@@ -1,0 +1,35 @@
+{
+  "schema_version": 1,
+  "name": "soundlab-fbb",
+  "vendor": "F-BB Community",
+  "version": "0.1.0",
+  "description": "Boardless FPGA 48kHz stereo Audio DSP & synth studio (AXI4-Stream fixed-point Drive/LPF/Bitcrusher/Delay + u-dma-buf + ALSA + Day-1 MP4/MP3/WAV media loading)",
+  "commands": [
+    {
+      "desc": "Stage 1: 48kHz Stereo Audio DSP Studio (Built-in Synth + External MP4/MP3/WAV -> RTL DSP -> ALSA)",
+      "cmd": "fbb lab {PLUGIN_DIR}/scenario/01_audio_dsp_studio"
+    }
+  ],
+  "panes": [
+    {
+      "id": "sl-rack-pane",
+      "title": "SoundLab DSP Rack",
+      "entry": "panes/sl-rack-pane/index.js"
+    },
+    {
+      "id": "sl-media-pane",
+      "title": "SoundLab Media Deck",
+      "entry": "panes/sl-media-pane/index.js"
+    },
+    {
+      "id": "sl-scope-pane",
+      "title": "SoundLab Scope & Spectrum",
+      "entry": "panes/sl-scope-pane/index.js"
+    },
+    {
+      "id": "sl-ai-pane",
+      "title": "SoundLab AI Analyzer",
+      "entry": "panes/sl-ai-pane/index.js"
+    }
+  ]
+}

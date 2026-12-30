@@ -1,0 +1,12 @@
+build/
+*.log
+*.vcd
+test_bin
+fbb_gdb.py
+.gdbinit
+vfpga_device_config.h
+*.bmp
+*.tmp
+node_modules/
+__pycache__/
+*.pyc

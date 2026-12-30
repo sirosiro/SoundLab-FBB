@@ -1,0 +1,24 @@
+# ARCHITECTURE_MANIFEST: SoundLab-FBB
+
+本マニフェストは、F-BB 外部プラグイン **`SoundLab-FBB`** の設計原則・ハードウェア境界・実機透過性方針を定義します。
+
+## 1. 設計原則
+- **プラグイン完全隔離（Zero Core Modification）**: F-BB コア（`dashboard/server.js`, `src/controller/`, `libfpgashim.c.template` 等）に `SoundLab-FBB` 固有の識別子を一切持ち込みません。通信は F-BB 標準契約（`mmio:write`、`GET/POST /api/shm/*`、WebSocket `audio:pcm` / `audio:stats`）のみを使用します。
+- **実機透過性 100%（`/dev/mem` 不使用）**: `main.c` は `#ifdef` 分岐・`/dev/mem`・ハードコード物理アドレスを一切含みません。`/sys/class/uio/*` 動的探索・`__sync_synchronize()`・非 `O_SYNC` `u-dma-buf`（`sync_for_device` / `sync_for_cpu`）・`S2MM` 前 `memset` 禁止・実サイズ `munmap()`・`<sound/asound.h>` 直接利用の最小 `ALSA`（`/dev/snd/pcmC0D0p`）を標準採用しています。
+- **単一データパス（Unified AXI4-Stream DSP）**: 内蔵波形ジェネレータ（`SRC_SELECT=0`）と外部メディア入力（`SRC_SELECT=1`）は、同一の Verilator 固定小数点パイプライン（`Drive/Saturation → LPF → Bitcrusher → Delay → Master Gain → Bypass Mux`）を通過します。
+- **Single Source of Truth**: UI スライダー状態は `dsp_ctrl0`（UIO）の共有メモリレジスタを唯一の正とし、ページリロードや Time-Travel 再生時にも `useRegisters().effectiveRegisters` と同期します。
+- **Day-1 外部メディア読込（`ffmpeg` 不要）**: ブラウザ標準の `AudioContext({ sampleRate: 48000 }).decodeAudioData()` で MP4 / WebM / MOV / MP3 / M4A / WAV から `48 kHz / S16_LE / 2ch` PCM を抽出し、`audio_src`（`64 KiB` SPSC リングバッファ）へ転送します。
+- **DSP テレメトリ & ローカル AI 解析**: `main.c` が入出力比較メトリクスを F-BB 標準契約 `/tmp/fbb_scenario_telemetry.json`（`soundlab-dsp-telemetry/v1`）へ原子的に出力し、`sl-ai-pane` が `useScenarioTelemetry()` で受信・トレース記録（最大 60 件）し、既存の `GET /api/ai/status` / `POST /api/ai/chat` 経由でローカル Ollama 解析および Markdown エクスポートを行います。
+
+## 2. ハードウェア構成（DTS / GTR）
+- `gpio0` (`/dev/uio1`, `0x40004000`): 汎用 GPIO
+- `axi_dma0` (`/dev/uio0`, `0x40005000`): PG021 Simple-Mode AXI DMA
+- `uart0` (`/dev/ttyPS0`, `0x40006000`): 対話コンソール
+- `dsp_ctrl0` (`/dev/uio4`, `0x40007000`): DSP 制御・テレメトリレジスタ（`RESET_DSP @ 0x44 : WO` ストローブ含む）
+- `audio_src` (`/dev/udmabuf0`, `0x40010000`, `64 KiB`): 入力 PCM リングバッファ（`16,384` stereo frames）
+- `audio_dst` (`/dev/udmabuf1`, `0x40020000`, `16 KiB`): 出力 PCM バッファ（`4,096` stereo frames）
+- `audio_out` (`/dev/snd/pcmC0D0p`): 最小 `ALSA` PCM 再生デバイス（`48 kHz / S16_LE / 2ch / period 512`）
+
+## 3. 実機（Zynq）移行時の留意点
+- `vfpga_top.v` の `delay_mem [0:16383]`（`32-bit × 16K = 64 KiB`）は Vivado Block RAM（BRAM 36Kb × 16 相当）に推論されます。`RESET_DSP` は `dly_count` / `dly_wr_ptr` の 1 サイクルクリアで実現しているため、実機合成時もクリア FSM 不要です。
+- 映像プレビューについて、外部 MP4 の `<video>` 再生は `sl-media-pane` 内で音声ミュート＋`SRC_RD_POS` 同期表示し、`HDMI Output` は `main.c` が出力するリアルタイム処理後波形（`/tmp/hdmi_output.bmp`）を表示します（F-BB コアへの独自画像アップロード API 追加を避け、隔離原則を維持）。
