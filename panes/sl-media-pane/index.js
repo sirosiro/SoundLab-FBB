@@ -1,4 +1,4 @@
-// @intent:responsibility SoundLab-FBB Media Deck DPPA pane (Day-1 MP4/WebM/MOV/MP3/M4A/WAV loader via decodeAudioData(48kHz), ring buffer feeder to audio_src u-dma-buf, synced video preview)
+// @intent:responsibility SoundLab-FBB Media & Test Signal Deck DPPA pane (MP4/WebM/MOV/MP3/M4A/WAV loader, evaluation test signals Noise/Sweep/Impulse/Arp, audio_src ring monitor, Time-Travel Read-Only interlock)
 export const minApiVersion = 1;
 
 const SAMPLE_RATE = 48000;
@@ -83,7 +83,7 @@ function makeDemoArpPcm(seconds = 8) {
     const freq = notes[step % notes.length];
     const env = Math.exp(-local / (SAMPLE_RATE * 0.14));
     phL += freq / SAMPLE_RATE;
-    phR += (freq * 1.004) / SAMPLE_RATE; // gentle stereo chorus
+    phR += (freq * 1.004) / SAMPLE_RATE;
     const sawL = ((phL % 1) * 2 - 1) * 0.55;
     const sawR = ((phR % 1) * 2 - 1) * 0.55;
     const sub = Math.sin(2 * Math.PI * (freq * 0.5) * i / SAMPLE_RATE) * 0.35;
@@ -93,11 +93,67 @@ function makeDemoArpPcm(seconds = 8) {
   return pcm;
 }
 
+// Deterministic seeded LCG white noise (-16000..+16000) for reproducible LPF FFT evaluation
+function makeWhiteNoisePcm(seconds = 4) {
+  const total = SAMPLE_RATE * seconds;
+  const pcm = new Int16Array(total * 2);
+  let seedL = 0x12345678;
+  let seedR = 0x9E3779B9;
+  for (let i = 0; i < total; i++) {
+    seedL = (Math.imul(seedL, 1664525) + 1013904223) >>> 0;
+    seedR = (Math.imul(seedR, 1664525) + 1013904223) >>> 0;
+    const l = ((seedL >>> 16) / 32768.0 - 1.0) * 14000;
+    const r = ((seedR >>> 16) / 32768.0 - 1.0) * 14000;
+    pcm[i * 2] = Math.round(l);
+    pcm[i * 2 + 1] = Math.round(r);
+  }
+  return pcm;
+}
+
+// Logarithmic sine sweep 40 Hz -> 16 kHz for observing LPF cutoff & aliasing across spectrum
+function makeLogSweepPcm(seconds = 4, f0 = 40, f1 = 16000) {
+  const total = SAMPLE_RATE * seconds;
+  const pcm = new Int16Array(total * 2);
+  const k = Math.log(f1 / f0);
+  let phase = 0;
+  for (let i = 0; i < total; i++) {
+    const t = i / total;
+    const freq = f0 * Math.exp(k * t);
+    phase += (2 * Math.PI * freq) / SAMPLE_RATE;
+    const fade = Math.min(1, i / 240, (total - 1 - i) / 240);
+    const v = Math.round(Math.sin(phase) * 18000 * fade);
+    pcm[i * 2] = v;
+    pcm[i * 2 + 1] = v;
+  }
+  return pcm;
+}
+
+// Periodic unit impulse (every 0.5 s) for Delay tail & LPF impulse-response inspection
+function makeImpulseTrainPcm(seconds = 2) {
+  const total = SAMPLE_RATE * seconds;
+  const pcm = new Int16Array(total * 2);
+  const period = Math.floor(SAMPLE_RATE * 0.5);
+  for (let i = 0; i < total; i += period) {
+    // 2-sample pulse makes it clearly visible in scope and audible without DC offset
+    pcm[i * 2] = 24000;
+    pcm[i * 2 + 1] = 24000;
+    if (i + 1 < total) {
+      pcm[(i + 1) * 2] = -24000;
+      pcm[(i + 1) * 2 + 1] = -24000;
+    }
+  }
+  return pcm;
+}
+
 export default function SoundLabMediaPane() {
   const React = window.React || window.FBB?.React;
   const { useState, useEffect, useRef } = window.FBB?.hooks || React;
   const dashboard = window.FBB?.useDashboard ? window.FBB.useDashboard() : null;
   const socket = dashboard?.socket;
+  const isTimeTravel = Boolean(dashboard?.isTimeTravelActive);
+  const audioStats = dashboard?.audioStats || null;
+  const brAudio = dashboard?.audioPlayerStats || null;
+  const hdmiAudioEnabled = Boolean(dashboard?.hdmiAudioEnabled);
   const regsCtx = window.FBB?.useRegisters ? window.FBB.useRegisters() : null;
   const rawRegs = regsCtx?.effectiveRegisters || regsCtx?.registers || dashboard?.registers || [];
 
@@ -110,11 +166,14 @@ export default function SoundLabMediaPane() {
     Object.assign(dsp, rawRegs.dsp_ctrl0);
   }
 
-  const [mediaName, setMediaName] = useState('No media loaded');
-  const [mediaType, setMediaType] = useState('none'); // 'none' | 'video' | 'audio' | 'demo'
+  const [mediaName, setMediaName] = useState('No media / signal loaded');
+  const [mediaType, setMediaType] = useState('none'); // 'none' | 'video' | 'audio' | 'signal'
   const [mediaUrl, setMediaUrl] = useState(null);
   const [durationSec, setDurationSec] = useState(0);
   const [cursorSec, setCursorSec] = useState(0);
+  const [ringBuffered, setRingBuffered] = useState(0);
+  const [avOffsetMs, setAvOffsetMs] = useState(0);
+  const [avSyncInfo, setAvSyncInfo] = useState({ driftMs: 0, latencyMs: 0, priming: false });
   const [playing, setPlaying] = useState(false);
   const [loop, setLoop] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -124,11 +183,20 @@ export default function SoundLabMediaPane() {
   const pcmRef = useRef(null);
   const totalFramesRef = useRef(0);
   const srcFrameRef = useRef(0);
+  const startFrameRef = useRef(0);
+  const baseRdPosRef = useRef(0);
+  const avOffsetMsRef = useRef(0);
+  const lastLiveRdPollRef = useRef(0);
+  const liveRdInflightRef = useRef(false);
   const wrPosRef = useRef(0);
   const rdPosRef = useRef(0);
   const flagsRef = useRef(0);
   const playingRef = useRef(false);
   const loopRef = useRef(true);
+  const timeTravelRef = useRef(isTimeTravel);
+  const audioStatsRef = useRef(audioStats);
+  const brAudioRef = useRef(brAudio);
+  const audioEnabledRef = useRef(hdmiAudioEnabled);
   const feedingRef = useRef(false);
   const genRef = useRef(0);
   const videoRef = useRef(null);
@@ -136,12 +204,21 @@ export default function SoundLabMediaPane() {
   const prevUrlRef = useRef(null);
 
   useEffect(() => {
-    rdPosRef.current = readU32(dsp, 'SRC_RD_POS', rdPosRef.current);
+    const rd = readU32(dsp, 'SRC_RD_POS', rdPosRef.current);
+    const wr = readU32(dsp, 'SRC_WR_POS', wrPosRef.current);
+    rdPosRef.current = rd;
     flagsRef.current = readU32(dsp, 'CTRL_FLAGS', flagsRef.current);
-  }, [dsp.SRC_RD_POS?.decimal, dsp.CTRL_FLAGS?.decimal]);
+    const avail = (wr - rd) | 0;
+    setRingBuffered(avail > 0 ? Math.min(SRC_RING_FRAMES, avail) : 0);
+  }, [dsp.SRC_RD_POS?.decimal, dsp.SRC_WR_POS?.decimal, dsp.CTRL_FLAGS?.decimal]);
 
   useEffect(() => { playingRef.current = playing; }, [playing]);
   useEffect(() => { loopRef.current = loop; }, [loop]);
+  useEffect(() => { timeTravelRef.current = isTimeTravel; }, [isTimeTravel]);
+  useEffect(() => { audioStatsRef.current = audioStats; }, [audioStats]);
+  useEffect(() => { brAudioRef.current = brAudio; }, [brAudio]);
+  useEffect(() => { audioEnabledRef.current = hdmiAudioEnabled; }, [hdmiAudioEnabled]);
+  useEffect(() => { avOffsetMsRef.current = avOffsetMs; }, [avOffsetMs]);
 
   useEffect(() => {
     return () => {
@@ -150,21 +227,26 @@ export default function SoundLabMediaPane() {
   }, []);
 
   const writeRegs = (regObj) => {
+    if (timeTravelRef.current) return;
     if (socket && socket.emit) {
       socket.emit('mmio:write', { deviceName: 'dsp_ctrl0', registers: regObj });
     }
   };
 
   const resetRingAndSeek = async (frameOffset, opts = {}) => {
+    if (timeTravelRef.current) return;
     const { pauseExt = false, resetDsp = false } = opts;
     genRef.current += 1;
     const myGen = genRef.current;
     const clampedFrame = Math.max(0, Math.min(totalFramesRef.current, frameOffset | 0));
     srcFrameRef.current = clampedFrame;
+    startFrameRef.current = clampedFrame;
     setCursorSec(clampedFrame / SAMPLE_RATE);
     if (videoRef.current && mediaType === 'video') {
+      videoRef.current.playbackRate = 1.0;
       videoRef.current.currentTime = clampedFrame / SAMPLE_RATE;
     }
+    setAvSyncInfo({ driftMs: 0, latencyMs: 0, priming: false });
     const patch = {};
     if (pauseExt) {
       const nextFlags = (flagsRef.current | FLAG_EXT_PAUSE) >>> 0;
@@ -177,9 +259,11 @@ export default function SoundLabMediaPane() {
     if (Object.keys(patch).length > 0) writeRegs(patch);
 
     const liveRd = await readLiveRdPos(rdPosRef.current);
-    if (myGen !== genRef.current) return;
+    if (myGen !== genRef.current || timeTravelRef.current) return;
     rdPosRef.current = liveRd;
+    baseRdPosRef.current = liveRd;
     wrPosRef.current = liveRd;
+    setRingBuffered(0);
     writeRegs({ SRC_WR_POS: liveRd >>> 0 });
   };
 
@@ -187,7 +271,12 @@ export default function SoundLabMediaPane() {
     playingRef.current = false;
     setPlaying(false);
     genRef.current += 1;
-    if (videoRef.current && mediaType === 'video') videoRef.current.pause();
+    if (videoRef.current && mediaType === 'video') {
+      videoRef.current.playbackRate = 1.0;
+      videoRef.current.pause();
+    }
+    setAvSyncInfo((prev) => ({ ...prev, priming: false }));
+    if (timeTravelRef.current) return;
     const nextFlags = (flagsRef.current | FLAG_EXT_PAUSE) >>> 0;
     flagsRef.current = nextFlags;
     const patch = { CTRL_FLAGS: nextFlags };
@@ -195,27 +284,106 @@ export default function SoundLabMediaPane() {
     writeRegs(patch);
   };
 
+  // Anchor directly on live SRC_RD_POS (read via /api/shm/read) and subtract ONLY
+  // downstream buffers AFTER SRC_RD_POS (C-Shim ALSA + Browser AudioWorklet) -> ZERO double-counting.
+  const syncVideoToHeardAudio = (liveRd) => {
+    const total = totalFramesRef.current;
+    if (total <= 0) return;
+    const pulled = (liveRd - baseRdPosRef.current) | 0;
+    const alsaDelay = Math.max(0, Number(audioStatsRef.current?.buffered_frames ?? audioStatsRef.current?.queued_frames ?? 0));
+    const brAvail = audioEnabledRef.current ? Math.max(0, Number(brAudioRef.current?.avail ?? 0)) : 0;
+    const downstreamLat = alsaDelay + brAvail;
+    const offsetFrames = Math.round((avOffsetMsRef.current / 1000) * SAMPLE_RATE);
+    const rawHeard = (pulled >= 0 ? pulled : 0) - downstreamLat + offsetFrames;
+    const isPriming = rawHeard < 0;
+    let heardFrame;
+    if (isPriming) {
+      heardFrame = startFrameRef.current;
+    } else if (loopRef.current) {
+      heardFrame = (startFrameRef.current + rawHeard) % total;
+    } else {
+      heardFrame = Math.min(total, startFrameRef.current + rawHeard);
+    }
+    setCursorSec(heardFrame / SAMPLE_RATE);
+
+    const v = videoRef.current;
+    if (!v || mediaType !== 'video') {
+      return;
+    }
+    v.muted = true;
+    const vDur = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : total / SAMPLE_RATE;
+    const targetT = Math.max(0, Math.min(vDur, heardFrame / SAMPLE_RATE));
+
+    if (isPriming) {
+      if (!v.paused) v.pause();
+      v.playbackRate = 1.0;
+      if (Math.abs(v.currentTime - targetT) > 0.02) {
+        v.currentTime = targetT;
+      }
+      setAvSyncInfo({ driftMs: 0, latencyMs: Math.round(downstreamLat / 48), priming: true });
+      return;
+    }
+
+    if (v.paused && playingRef.current) {
+      v.play().catch(() => { });
+    }
+    let drift = targetT - v.currentTime;
+    if (loopRef.current && vDur > 1) {
+      if (drift > vDur / 2) drift -= vDur;
+      else if (drift < -vDur / 2) drift += vDur;
+    }
+    const absDrift = Math.abs(drift);
+    if (absDrift > 0.25) {
+      v.currentTime = targetT;
+      v.playbackRate = 1.0;
+    } else if (absDrift > 0.03) {
+      // Smooth catch-up avoids keyframe stutter from repeated hard seeks
+      v.playbackRate = Math.max(0.85, Math.min(1.15, 1.0 + drift * 1.5));
+    } else {
+      v.playbackRate = 1.0;
+    }
+    setAvSyncInfo({
+      driftMs: Math.round(drift * 1000),
+      latencyMs: Math.round(downstreamLat / 48),
+      priming: false,
+    });
+  };
+
   // Ring-buffer feeder loop (keeps up to 14,336 frames ahead of main.c SRC_RD_POS)
   useEffect(() => {
     const timer = setInterval(async () => {
-      if (!playingRef.current || feedingRef.current) return;
+      if (!playingRef.current || timeTravelRef.current) return;
       const pcm = pcmRef.current;
       const total = totalFramesRef.current;
       if (!pcm || total === 0) return;
 
-      const myGen = genRef.current;
+      // Poll exact SRC_RD_POS from SHM (~11 Hz) to avoid 5 Hz stale register double-counting
+      const nowMs = Date.now();
+      if (!liveRdInflightRef.current && nowMs - lastLiveRdPollRef.current >= 85) {
+        const pollGen = genRef.current;
+        liveRdInflightRef.current = true;
+        lastLiveRdPollRef.current = nowMs;
+        readLiveRdPos(rdPosRef.current)
+          .then((freshRd) => {
+            if (pollGen !== genRef.current || !playingRef.current || timeTravelRef.current) return;
+            rdPosRef.current = freshRd;
+            syncVideoToHeardAudio(freshRd);
+          })
+          .finally(() => {
+            liveRdInflightRef.current = false;
+          });
+      }
+
       const rd = rdPosRef.current >>> 0;
       const buffered = (wrPosRef.current - rd) | 0;
-      if (buffered >= HIGH_WATER_FRAMES) {
-        if (videoRef.current && mediaType === 'video') {
-          const targetT = Math.max(0, (srcFrameRef.current - buffered) / SAMPLE_RATE);
-          if (Math.abs(videoRef.current.currentTime - targetT) > 0.12) {
-            videoRef.current.currentTime = targetT;
-          }
-        }
+      const clampedBuf = buffered > 0 ? Math.min(SRC_RING_FRAMES, buffered) : 0;
+      setRingBuffered(clampedBuf);
+
+      if (feedingRef.current || buffered >= HIGH_WATER_FRAMES) {
         return;
       }
 
+      const myGen = genRef.current;
       feedingRef.current = true;
       try {
         const framesToSend = Math.min(CHUNK_FRAMES, HIGH_WATER_FRAMES - Math.max(0, buffered));
@@ -235,20 +403,22 @@ export default function SoundLabMediaPane() {
           chunk[i * 2 + 1] = pcm[srcPos * 2 + 1];
           srcPos++;
         }
+        if (timeTravelRef.current || myGen !== genRef.current || !playingRef.current) return;
         const bytes = new Uint8Array(chunk.buffer);
         const ringIdx = (wrPosRef.current >>> 0) % SRC_RING_FRAMES;
         const firstFrames = Math.min(framesToSend, SRC_RING_FRAMES - ringIdx);
         const firstBytes = firstFrames * 4;
         await writeShmBytes('audio_src', ringIdx * 4, bytes.subarray(0, firstBytes));
-        if (myGen !== genRef.current || !playingRef.current) return;
+        if (timeTravelRef.current || myGen !== genRef.current || !playingRef.current) return;
         if (firstFrames < framesToSend) {
           await writeShmBytes('audio_src', 0, bytes.subarray(firstBytes));
-          if (myGen !== genRef.current || !playingRef.current) return;
+          if (timeTravelRef.current || myGen !== genRef.current || !playingRef.current) return;
         }
         wrPosRef.current = (wrPosRef.current + framesToSend) >>> 0;
         srcFrameRef.current = srcPos;
         writeRegs({ SRC_WR_POS: wrPosRef.current });
-        setCursorSec(srcPos / SAMPLE_RATE);
+        const nextBuf = (wrPosRef.current - rdPosRef.current) | 0;
+        setRingBuffered(nextBuf > 0 ? Math.min(SRC_RING_FRAMES, nextBuf) : 0);
         if (hitEnd) {
           pauseExternalPlayback(false);
         }
@@ -264,7 +434,23 @@ export default function SoundLabMediaPane() {
     return () => clearInterval(timer);
   }, [mediaType]);
 
+  const loadGeneratedSignal = (label, pcm) => {
+    if (isTimeTravel) return;
+    setError('');
+    setWarn('');
+    pauseExternalPlayback(true);
+    pcmRef.current = pcm;
+    totalFramesRef.current = pcm.length / 2;
+    if (prevUrlRef.current) { URL.revokeObjectURL(prevUrlRef.current); prevUrlRef.current = null; }
+    setMediaUrl(null);
+    setMediaType('signal');
+    setMediaName(label);
+    setDurationSec((pcm.length / 2) / SAMPLE_RATE);
+    resetRingAndSeek(0, { pauseExt: true, resetDsp: true });
+  };
+
   const handleFileChange = async (e) => {
+    if (isTimeTravel) return;
     const file = e.target.files && e.target.files[0];
     if (!file) return;
     setError('');
@@ -297,54 +483,44 @@ export default function SoundLabMediaPane() {
     }
   };
 
-  const handleLoadDemo = () => {
-    setError('');
-    setWarn('');
-    pauseExternalPlayback(true);
-    const pcm = makeDemoArpPcm(8);
-    pcmRef.current = pcm;
-    totalFramesRef.current = pcm.length / 2;
-    if (prevUrlRef.current) { URL.revokeObjectURL(prevUrlRef.current); prevUrlRef.current = null; }
-    setMediaUrl(null);
-    setMediaType('demo');
-    setMediaName('Built-in Demo Arp Loop (8.0s, 48kHz Stereo)');
-    setDurationSec(8.0);
-    resetRingAndSeek(0, { pauseExt: true, resetDsp: true });
-  };
-
   const handlePlayToggle = async () => {
-    if (!pcmRef.current || totalFramesRef.current === 0) return;
+    if (isTimeTravel || !pcmRef.current || totalFramesRef.current === 0) return;
     if (!playingRef.current) {
       genRef.current += 1;
       const myGen = genRef.current;
       const liveRd = await readLiveRdPos(rdPosRef.current);
-      if (myGen !== genRef.current) return;
+      if (myGen !== genRef.current || timeTravelRef.current) return;
       rdPosRef.current = liveRd;
+      baseRdPosRef.current = liveRd;
       wrPosRef.current = liveRd;
+      startFrameRef.current = srcFrameRef.current;
       const nextFlags = ((flagsRef.current | FLAG_SRC_SELECT) & ~FLAG_EXT_PAUSE) >>> 0;
       flagsRef.current = nextFlags;
       writeRegs({ SRC_WR_POS: liveRd >>> 0, CTRL_FLAGS: nextFlags });
       playingRef.current = true;
       setPlaying(true);
       if (videoRef.current && mediaType === 'video') {
-        videoRef.current.muted = true; // Audio comes exclusively through FPGA RTL DSP -> ALSA!
+        // Keep video paused at startFrame until audio fills downstream buffers (avoids leading video!)
+        videoRef.current.muted = true;
+        videoRef.current.playbackRate = 1.0;
+        videoRef.current.pause();
         videoRef.current.currentTime = srcFrameRef.current / SAMPLE_RATE;
-        videoRef.current.play().catch(() => { });
       }
     } else {
       pauseExternalPlayback(false);
     }
   };
 
-  const btnStyle = (active, color = '#a78bfa') => ({
-    padding: '5px 10px',
-    fontSize: '11px',
+  const btnStyle = (active, color = '#a78bfa', disabled = false) => ({
+    padding: '4px 8px',
+    fontSize: '10px',
     fontWeight: 600,
     borderRadius: '5px',
     border: `1px solid ${active ? color : '#334155'}`,
     background: active ? `${color}28` : '#1e293b',
-    color: active ? color : '#e2e8f0',
-    cursor: 'pointer',
+    color: disabled ? '#475569' : (active ? color : '#e2e8f0'),
+    cursor: disabled ? 'not-allowed' : 'pointer',
+    opacity: disabled ? 0.65 : 1,
   });
 
   const fmtTime = (s) => {
@@ -353,19 +529,30 @@ export default function SoundLabMediaPane() {
     return `${m}:${String(rem).padStart(2, '0')}`;
   };
 
+  const ringPct = Math.max(0, Math.min(100, (ringBuffered / SRC_RING_FRAMES) * 100));
+  const ringLow = playing && ringBuffered < 2048;
+
   return React.createElement('div', {
     style: {
-      height: '100%', display: 'flex', flexDirection: 'column', gap: '8px', padding: '10px',
-      background: '#0f172a', color: '#e2e8f0', fontFamily: 'Inter, system-ui, sans-serif', fontSize: '12px', overflowY: 'auto',
+      height: '100%', display: 'flex', flexDirection: 'column', gap: '6px', padding: '8px 10px',
+      background: '#0f172a', color: '#e2e8f0', fontFamily: 'Inter, system-ui, sans-serif', fontSize: '11px', overflowY: 'auto',
     }
   },
+    isTimeTravel && React.createElement('div', {
+      style: {
+        padding: '4px 8px', borderRadius: '5px',
+        background: '#0c4a6e55', border: '1px solid #38bdf8', color: '#7dd3fc',
+        fontSize: '10px', fontWeight: 700, fontFamily: 'monospace', textAlign: 'center',
+      }
+    }, 'TIME-TRAVEL (READ-ONLY) — DMA feed locked'),
+
     React.createElement('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center' } },
-      React.createElement('span', { style: { fontWeight: 700, fontSize: '13px', color: '#a78bfa' } }, 'SoundLab Media Deck'),
-      React.createElement('span', { style: { fontSize: '10px', color: '#64748b', fontFamily: 'monospace' } }, '48kHz S16_LE → u-dma-buf')
+      React.createElement('span', { style: { fontWeight: 700, fontSize: '12px', color: '#a78bfa' } }, 'SoundLab Media & Test Signals'),
+      React.createElement('span', { style: { fontSize: '9px', color: '#64748b', fontFamily: 'monospace' } }, '48kHz S16_LE → u-dma-buf')
     ),
 
-    // File controls
-    React.createElement('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap' } },
+    // External file + evaluation test signals
+    React.createElement('div', { style: { display: 'flex', gap: '4px', flexWrap: 'wrap' } },
       React.createElement('input', {
         ref: fileInputRef,
         type: 'file',
@@ -374,25 +561,41 @@ export default function SoundLabMediaPane() {
         style: { display: 'none' },
       }),
       React.createElement('button', {
-        style: btnStyle(false, '#38bdf8'),
-        disabled: busy,
+        style: btnStyle(false, '#38bdf8', busy || isTimeTravel),
+        disabled: busy || isTimeTravel,
         onClick: () => fileInputRef.current && fileInputRef.current.click(),
       }, busy ? 'Decoding...' : 'Load Media (MP4/MP3/WAV)'),
       React.createElement('button', {
-        style: btnStyle(false, '#10b981'),
-        onClick: handleLoadDemo,
-      }, 'Load Demo Arp')
+        style: btnStyle(false, '#10b981', isTimeTravel),
+        disabled: isTimeTravel,
+        onClick: () => loadGeneratedSignal('Eval Signal: White Noise (4.0s, seeded LCG, 48kHz)', makeWhiteNoisePcm(4)),
+      }, 'Noise'),
+      React.createElement('button', {
+        style: btnStyle(false, '#22d3ee', isTimeTravel),
+        disabled: isTimeTravel,
+        onClick: () => loadGeneratedSignal('Eval Signal: Log Sweep 40Hz→16kHz (4.0s, 48kHz)', makeLogSweepPcm(4)),
+      }, 'Sweep'),
+      React.createElement('button', {
+        style: btnStyle(false, '#f59e0b', isTimeTravel),
+        disabled: isTimeTravel,
+        onClick: () => loadGeneratedSignal('Eval Signal: Impulse Train 0.5s interval (2.0s, 48kHz)', makeImpulseTrainPcm(2)),
+      }, 'Impulse'),
+      React.createElement('button', {
+        style: btnStyle(false, '#94a3b8', isTimeTravel),
+        disabled: isTimeTravel,
+        onClick: () => loadGeneratedSignal('Built-in Demo Arp Loop (8.0s, 48kHz Stereo)', makeDemoArpPcm(8)),
+      }, 'Demo Arp')
     ),
 
     // Media info + warnings
-    React.createElement('div', { style: { fontSize: '11px', color: '#cbd5e1', background: '#1e293b', border: '1px solid #334155', borderRadius: '5px', padding: '6px 8px', wordBreak: 'break-all' } }, mediaName),
+    React.createElement('div', { style: { fontSize: '10px', color: '#cbd5e1', background: '#1e293b', border: '1px solid #334155', borderRadius: '5px', padding: '5px 7px', wordBreak: 'break-all' } }, mediaName),
     warn && React.createElement('div', { style: { fontSize: '10px', color: '#fbbf24', background: '#451a0322', border: '1px solid #d97706', borderRadius: '4px', padding: '4px 6px' } }, warn),
     error && React.createElement('div', { style: { fontSize: '10px', color: '#f87171', background: '#7f1d1d33', border: '1px solid #ef4444', borderRadius: '4px', padding: '4px 6px' } }, error),
 
-    // Video preview or artwork placeholder
+    // Video preview or test-signal placeholder
     React.createElement('div', {
       style: {
-        flex: 1, minHeight: '130px', background: '#020617', border: '1px solid #334155',
+        flex: 1, minHeight: '95px', background: '#020617', border: '1px solid #334155',
         borderRadius: '6px', display: 'flex', alignItems: 'center', justifyContent: 'center', overflow: 'hidden', position: 'relative',
       }
     },
@@ -401,39 +604,49 @@ export default function SoundLabMediaPane() {
           ref: videoRef,
           src: mediaUrl,
           muted: true,
-          loop,
           playsInline: true,
           style: { width: '100%', height: '100%', objectFit: 'contain' },
         })
-        : React.createElement('div', { style: { textAlign: 'center', color: '#475569', padding: '12px' } },
-          React.createElement('div', { style: { fontSize: '26px', marginBottom: '4px' } }, mediaType === 'none' ? '🎵' : '🎧'),
-          React.createElement('div', { style: { fontSize: '11px' } }, mediaType === 'none' ? 'Load MP4/MP3/WAV or click Load Demo Arp' : 'Audio-only stream active → FPGA RTL DSP → ALSA'),
-          React.createElement('div', { style: { fontSize: '10px', color: '#334155', marginTop: '3px' } }, 'Video audio is muted; output plays via AudioWorklet')
+        : React.createElement('div', { style: { textAlign: 'center', color: '#475569', padding: '10px' } },
+          React.createElement('div', { style: { fontSize: '20px', marginBottom: '3px' } }, mediaType === 'none' ? '🧪' : '📡'),
+          React.createElement('div', { style: { fontSize: '10px' } }, mediaType === 'none' ? 'Load test signal (Noise / Sweep / Impulse) or MP4/MP3/WAV' : 'Audio test stream → u-dma-buf → RTL DSP → ALSA'),
+          React.createElement('div', { style: { fontSize: '9px', color: '#334155', marginTop: '2px' } }, 'Video audio is muted; output plays via AudioWorklet')
         )
     ),
 
+    // audio_src u-dma-buf ring buffer monitor
+    React.createElement('div', { style: { display: 'flex', flexDirection: 'column', gap: '2px' } },
+      React.createElement('div', { style: { display: 'flex', justifyContent: 'space-between', fontSize: '9px', fontFamily: 'monospace', color: ringLow ? '#fbbf24' : '#94a3b8' } },
+        React.createElement('span', null, 'audio_src Ring Buffer (u-dma-buf 64KiB)'),
+        React.createElement('span', null, `${ringBuffered} / ${SRC_RING_FRAMES}f (${(ringBuffered / 48).toFixed(0)} ms)`)
+      ),
+      React.createElement('div', { style: { height: '6px', background: '#1e293b', borderRadius: '3px', overflow: 'hidden', border: '1px solid #334155' } },
+        React.createElement('div', { style: { width: `${ringPct}%`, height: '100%', background: ringLow ? '#f59e0b' : '#a78bfa', transition: 'width 120ms linear' } })
+      )
+    ),
+
     // Transport bar
-    React.createElement('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px', background: '#1e293b', border: '1px solid #334155', borderRadius: '6px', padding: '8px' } },
+    React.createElement('div', { style: { display: 'flex', flexDirection: 'column', gap: '5px', background: '#1e293b', border: '1px solid #334155', borderRadius: '6px', padding: '6px 8px' } },
       React.createElement('input', {
         type: 'range',
         min: 0,
         max: Math.max(0.1, durationSec),
         step: 0.05,
         value: Math.min(cursorSec, durationSec),
-        disabled: totalFramesRef.current === 0,
+        disabled: isTimeTravel || totalFramesRef.current === 0,
         onChange: (e) => resetRingAndSeek(Number(e.target.value) * SAMPLE_RATE),
-        style: { width: '100%', accentColor: '#a78bfa', cursor: 'pointer', margin: 0 },
+        style: { width: '100%', accentColor: '#a78bfa', cursor: (isTimeTravel || totalFramesRef.current === 0) ? 'not-allowed' : 'pointer', margin: 0 },
       }),
       React.createElement('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px' } },
-        React.createElement('div', { style: { display: 'flex', gap: '6px' } },
+        React.createElement('div', { style: { display: 'flex', gap: '4px' } },
           React.createElement('button', {
-            style: btnStyle(playing, '#10b981'),
-            disabled: totalFramesRef.current === 0,
+            style: btnStyle(playing, '#10b981', isTimeTravel || totalFramesRef.current === 0),
+            disabled: isTimeTravel || totalFramesRef.current === 0,
             onClick: handlePlayToggle,
           }, playing ? 'Pause' : 'Play'),
           React.createElement('button', {
-            style: btnStyle(false, '#64748b'),
-            disabled: totalFramesRef.current === 0,
+            style: btnStyle(false, '#64748b', isTimeTravel || totalFramesRef.current === 0),
+            disabled: isTimeTravel || totalFramesRef.current === 0,
             onClick: () => {
               pauseExternalPlayback(true);
               resetRingAndSeek(0, { pauseExt: true, resetDsp: true });
@@ -444,7 +657,35 @@ export default function SoundLabMediaPane() {
             onClick: () => setLoop(!loop),
           }, loop ? 'Loop: ON' : 'Loop: OFF')
         ),
-        React.createElement('span', { style: { fontFamily: 'monospace', fontSize: '11px', color: '#cbd5e1' } }, `${fmtTime(cursorSec)} / ${fmtTime(durationSec)}`)
+        React.createElement('span', { style: { fontFamily: 'monospace', fontSize: '10px', color: '#cbd5e1', display: 'flex', alignItems: 'center', gap: '6px' } },
+          mediaType === 'video' && React.createElement('span', {
+            style: {
+              fontSize: '9px',
+              padding: '1px 4px',
+              borderRadius: '3px',
+              background: avSyncInfo.priming ? '#f59e0b22' : (Math.abs(avSyncInfo.driftMs) > 80 ? '#ef444422' : '#10b98122'),
+              border: `1px solid ${avSyncInfo.priming ? '#f59e0b' : (Math.abs(avSyncInfo.driftMs) > 80 ? '#ef4444' : '#10b981')}`,
+              color: avSyncInfo.priming ? '#fbbf24' : (Math.abs(avSyncInfo.driftMs) > 80 ? '#f87171' : '#34d399'),
+            }
+          }, avSyncInfo.priming ? `A/V PRIMING (${avSyncInfo.latencyMs}ms)` : `A/V Δ:${avSyncInfo.driftMs >= 0 ? '+' : ''}${avSyncInfo.driftMs}ms (lat ${avSyncInfo.latencyMs}ms)`),
+          `${fmtTime(cursorSec)} / ${fmtTime(durationSec)}`
+        )
+      ),
+      mediaType === 'video' && React.createElement('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', fontSize: '9px', fontFamily: 'monospace', color: '#94a3b8' } },
+        React.createElement('span', { style: { whiteSpace: 'nowrap' }, title: 'Fine-tune video vs audio timing (+ms advances video, -ms delays video)' }, `A/V Offset: ${avOffsetMs >= 0 ? '+' : ''}${avOffsetMs}ms`),
+        React.createElement('input', {
+          type: 'range',
+          min: -500,
+          max: 500,
+          step: 10,
+          value: avOffsetMs,
+          onChange: (e) => setAvOffsetMs(Number(e.target.value)),
+          style: { flex: 1, accentColor: '#22d3ee', cursor: 'pointer', margin: 0, height: '12px' },
+        }),
+        React.createElement('button', {
+          style: { ...btnStyle(false, '#64748b'), padding: '1px 5px', fontSize: '9px' },
+          onClick: () => setAvOffsetMs(0),
+        }, '0ms')
       )
     )
   );

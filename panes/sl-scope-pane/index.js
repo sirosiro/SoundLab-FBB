@@ -1,17 +1,24 @@
-// @intent:responsibility SoundLab-FBB Scope & Spectrum DPPA pane (real-time waveform with zero-crossing trigger, 256-pt radix-2 FFT spectrum, ALSA buffer/XRUN readout)
+// @intent:responsibility SoundLab-FBB Scope & Spectrum DPPA pane (on-demand rendering, 1024-pt Hann FFT with Hz/dB axes, Hold Ref comparison curve, IN/OUT telemetry strip, dual C-Shim ALSA + Browser AudioWorklet buffer/underrun bars)
 export const minApiVersion = 1;
 
-const FFT_N = 256;
+const SAMPLE_RATE = 48000;
+const FFT_N = 1024; // 46.875 Hz/bin resolution @ 48 kHz
+const DB_FLOOR = -72;
 
-// Pure-JS radix-2 Cooley-Tukey FFT (zero external deps)
-function computeFftMag(samples) {
+// Precompute Hann window once (zero alloc in draw path)
+const HANN = new Float32Array(FFT_N);
+for (let i = 0; i < FFT_N; i++) {
+  HANN[i] = 0.5 * (1 - Math.cos((2 * Math.PI * i) / (FFT_N - 1)));
+}
+const HANN_SUM = FFT_N * 0.5;
+
+// Pure-JS radix-2 Cooley-Tukey FFT returning magnitude in dBFS [DB_FLOOR..0]
+function computeFftDb(samples) {
   const re = new Float32Array(FFT_N);
   const im = new Float32Array(FFT_N);
   for (let i = 0; i < FFT_N; i++) {
-    const w = 0.5 * (1 - Math.cos((2 * Math.PI * i) / (FFT_N - 1)));
-    re[i] = (samples[i] || 0) * w;
+    re[i] = (samples[i] || 0) * HANN[i];
   }
-  // Bit reversal
   let j = 0;
   for (let i = 1; i < FFT_N; i++) {
     let bit = FFT_N >> 1;
@@ -46,181 +53,388 @@ function computeFftMag(samples) {
     }
   }
   const bins = FFT_N >> 1;
-  const mag = new Float32Array(bins);
+  const db = new Float32Array(bins);
   for (let i = 0; i < bins; i++) {
-    const m = Math.sqrt(re[i] * re[i] + im[i] * im[i]) / (FFT_N * 0.25);
-    mag[i] = Math.max(0, Math.min(1, Math.log10(1 + m * 9)));
+    const mag = (Math.sqrt(re[i] * re[i] + im[i] * im[i]) * 2) / HANN_SUM;
+    const val = mag > 1e-6 ? 20 * Math.log10(mag) : DB_FLOOR;
+    db[i] = Math.max(DB_FLOOR, Math.min(0, val));
   }
-  return mag;
+  return db;
+}
+
+function fmt(v, d = 1) {
+  return typeof v === 'number' && Number.isFinite(v) ? v.toFixed(d) : '-';
 }
 
 export default function SoundLabScopePane() {
   const React = window.React || window.FBB?.React;
-  const { useEffect, useRef } = window.FBB?.hooks || React;
+  const { useState, useEffect, useRef, useCallback } = window.FBB?.hooks || React;
   const dashboard = window.FBB?.useDashboard ? window.FBB.useDashboard() : null;
+  const wsTelemetry = window.FBB?.useScenarioTelemetry ? window.FBB.useScenarioTelemetry() : null;
+  const tlm = (wsTelemetry && wsTelemetry.schema === 'soundlab-dsp-telemetry/v1') ? wsTelemetry : null;
+
   const lastPcmRef = dashboard?.lastAudioPcmRef;
   const audioStats = dashboard?.audioStats || null;
+  const brAudio = dashboard?.audioPlayerStats || null;
   const audioPcmCount = dashboard?.audioPcmCount || 0;
   const hdmiAudioEnabled = Boolean(dashboard?.hdmiAudioEnabled);
   const hasAlsa = Boolean(dashboard?.hasAlsa);
 
+  const [maxFreqKhz, setMaxFreqKhz] = useState(12); // 12 kHz or 24 kHz
+  const [hasRef, setHasRef] = useState(false);
+  const [resizeTick, setResizeTick] = useState(0);
+
+  const waveWrapRef = useRef(null);
+  const fftWrapRef = useRef(null);
   const waveCanvasRef = useRef(null);
   const fftCanvasRef = useRef(null);
+  const ringLRef = useRef(new Float32Array(FFT_N));
+  const ringRRef = useRef(new Float32Array(FFT_N));
+  const ringValidRef = useRef(0);
+  const lastDbRef = useRef(null);
+  const refDbRef = useRef(null);
+  const refWaveRef = useRef(null);
 
+  // Append newest PCM chunk into rolling 1024-sample window
   useEffect(() => {
-    let rafId = 0;
-    const draw = () => {
-      const pkt = lastPcmRef && lastPcmRef.current;
-      // Time-domain oscilloscope
-      const wc = waveCanvasRef.current;
-      if (wc) {
-        const dpr = window.devicePixelRatio || 1;
-        const rect = wc.getBoundingClientRect();
-        const tw = Math.max(10, Math.round(rect.width * dpr));
-        const th = Math.max(10, Math.round(rect.height * dpr));
-        if (wc.width !== tw || wc.height !== th) { wc.width = tw; wc.height = th; }
-        const ctx = wc.getContext('2d');
-        ctx.fillStyle = '#020617';
-        ctx.fillRect(0, 0, tw, th);
-        // Subtle graticule
+    const pkt = lastPcmRef && lastPcmRef.current;
+    if (!pkt || !pkt.left || pkt.left.length === 0) return;
+    const L = pkt.left;
+    const R = pkt.right || L;
+    const n = L.length;
+    const rL = ringLRef.current;
+    const rR = ringRRef.current;
+    if (n >= FFT_N) {
+      rL.set(L.subarray(n - FFT_N));
+      rR.set(R.subarray(n - FFT_N));
+      ringValidRef.current = FFT_N;
+    } else {
+      rL.copyWithin(0, n);
+      rR.copyWithin(0, n);
+      rL.set(L, FFT_N - n);
+      rR.set(R, FFT_N - n);
+      ringValidRef.current = Math.min(FFT_N, ringValidRef.current + n);
+    }
+  }, [audioPcmCount, lastPcmRef]);
+
+  // Trigger redraw only on container resize (no idle 60 FPS busy-loop)
+  useEffect(() => {
+    if (typeof ResizeObserver === 'undefined') return undefined;
+    const ro = new ResizeObserver(() => setResizeTick((t) => t + 1));
+    if (waveWrapRef.current) ro.observe(waveWrapRef.current);
+    if (fftWrapRef.current) ro.observe(fftWrapRef.current);
+    return () => ro.disconnect();
+  }, []);
+
+  const drawAll = useCallback(() => {
+    const pkt = lastPcmRef && lastPcmRef.current;
+    const dpr = window.devicePixelRatio || 1;
+
+    // 1. Time-domain oscilloscope
+    const wc = waveCanvasRef.current;
+    if (wc) {
+      const rect = wc.getBoundingClientRect();
+      const tw = Math.max(10, Math.round(rect.width * dpr));
+      const th = Math.max(10, Math.round(rect.height * dpr));
+      if (wc.width !== tw || wc.height !== th) { wc.width = tw; wc.height = th; }
+      const ctx = wc.getContext('2d');
+      ctx.fillStyle = '#020617';
+      ctx.fillRect(0, 0, tw, th);
+      ctx.strokeStyle = '#1e293b';
+      ctx.lineWidth = Math.max(1, dpr);
+      for (let gx = 1; gx < 8; gx++) {
+        const x = (tw * gx) / 8;
+        ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, th); ctx.stroke();
+      }
+      for (let gy = 1; gy < 4; gy++) {
+        const y = (th * gy) / 4;
+        ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(tw, y); ctx.stroke();
+      }
+      // Midline label
+      ctx.fillStyle = '#475569';
+      ctx.font = `${Math.round(9 * dpr)}px monospace`;
+      ctx.fillText('0', 4 * dpr, th / 2 - 3 * dpr);
+      ctx.fillText('+1.0', 4 * dpr, 11 * dpr);
+      ctx.fillText('-1.0', 4 * dpr, th - 4 * dpr);
+
+      const midY = th / 2;
+      const amp = th * 0.44;
+      // Optional held reference waveform (dashed amber)
+      if (refWaveRef.current) {
+        const rw = refWaveRef.current;
+        ctx.save();
+        ctx.setLineDash([4 * dpr, 3 * dpr]);
+        ctx.strokeStyle = '#f59e0b88';
+        ctx.lineWidth = 1.1 * dpr;
+        ctx.beginPath();
+        for (let i = 0; i < rw.length; i++) {
+          const x = (i / (rw.length - 1)) * tw;
+          const y = midY - rw[i] * amp;
+          if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+        }
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      if (pkt && pkt.left && pkt.left.length > 32) {
+        const L = pkt.left;
+        const R = pkt.right || L;
+        let start = 0;
+        const limit = Math.min(L.length - 128, Math.floor(L.length / 2));
+        for (let i = 1; i < limit; i++) {
+          if (L[i - 1] <= 0 && L[i] > 0) { start = i; break; }
+        }
+        const span = Math.min(256, L.length - start);
+
+        ctx.strokeStyle = '#22d3ee';
+        ctx.lineWidth = 1.6 * dpr;
+        ctx.beginPath();
+        for (let i = 0; i < span; i++) {
+          const x = (i / (span - 1)) * tw;
+          const y = midY - L[start + i] * amp;
+          if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+        }
+        ctx.stroke();
+
+        ctx.strokeStyle = '#a78bfa99';
+        ctx.lineWidth = 1.1 * dpr;
+        ctx.beginPath();
+        for (let i = 0; i < span; i++) {
+          const x = (i / (span - 1)) * tw;
+          const y = midY - R[start + i] * amp;
+          if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+        }
+        ctx.stroke();
+      }
+    }
+
+    // 2. 1024-pt FFT Spectrum with Hz & dB scale axes
+    const fc = fftCanvasRef.current;
+    if (fc) {
+      const rect = fc.getBoundingClientRect();
+      const tw = Math.max(10, Math.round(rect.width * dpr));
+      const th = Math.max(10, Math.round(rect.height * dpr));
+      if (fc.width !== tw || fc.height !== th) { fc.width = tw; fc.height = th; }
+      const ctx = fc.getContext('2d');
+      ctx.fillStyle = '#020617';
+      ctx.fillRect(0, 0, tw, th);
+
+      const padL = 32 * dpr;
+      const padB = 14 * dpr;
+      const padT = 5 * dpr;
+      const padR = 6 * dpr;
+      const pw = Math.max(10, tw - padL - padR);
+      const ph = Math.max(10, th - padT - padB);
+      const showBins = Math.min(FFT_N >> 1, Math.round((maxFreqKhz * 1000) / (SAMPLE_RATE / FFT_N)));
+
+      // dB horizontal gridlines
+      ctx.font = `${Math.round(8.5 * dpr)}px monospace`;
+      ctx.textAlign = 'right';
+      ctx.textBaseline = 'middle';
+      for (const dbMark of [0, -24, -48, -72]) {
+        const y = padT + ((0 - dbMark) / (0 - DB_FLOOR)) * ph;
         ctx.strokeStyle = '#1e293b';
         ctx.lineWidth = Math.max(1, dpr);
-        for (let gx = 1; gx < 8; gx++) {
-          const x = (tw * gx) / 8;
-          ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, th); ctx.stroke();
-        }
-        for (let gy = 1; gy < 4; gy++) {
-          const y = (th * gy) / 4;
-          ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(tw, y); ctx.stroke();
-        }
-        if (pkt && pkt.left && pkt.left.length > 32) {
-          const L = pkt.left;
-          const R = pkt.right || L;
-          // Rising zero-crossing trigger
-          let start = 0;
-          const limit = Math.min(L.length - 128, Math.floor(L.length / 2));
-          for (let i = 1; i < limit; i++) {
-            if (L[i - 1] <= 0 && L[i] > 0) { start = i; break; }
-          }
-          const span = Math.min(256, L.length - start);
-          const midY = th / 2;
-          const amp = th * 0.42;
-
-          ctx.strokeStyle = '#22d3ee';
-          ctx.lineWidth = 1.6 * dpr;
-          ctx.beginPath();
-          for (let i = 0; i < span; i++) {
-            const x = (i / (span - 1)) * tw;
-            const y = midY - L[start + i] * amp;
-            if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
-          }
-          ctx.stroke();
-
-          ctx.strokeStyle = '#f59e0b99';
-          ctx.lineWidth = 1.2 * dpr;
-          ctx.beginPath();
-          for (let i = 0; i < span; i++) {
-            const x = (i / (span - 1)) * tw;
-            const y = midY - R[start + i] * amp;
-            if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
-          }
-          ctx.stroke();
-        }
+        ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(padL + pw, y); ctx.stroke();
+        ctx.fillStyle = '#64748b';
+        ctx.fillText(`${dbMark}`, padL - 4 * dpr, y);
       }
 
-      // FFT Spectrum
-      const fc = fftCanvasRef.current;
-      if (fc) {
-        const dpr = window.devicePixelRatio || 1;
-        const rect = fc.getBoundingClientRect();
-        const tw = Math.max(10, Math.round(rect.width * dpr));
-        const th = Math.max(10, Math.round(rect.height * dpr));
-        if (fc.width !== tw || fc.height !== th) { fc.width = tw; fc.height = th; }
-        const ctx = fc.getContext('2d');
-        ctx.fillStyle = '#020617';
-        ctx.fillRect(0, 0, tw, th);
-        if (pkt && pkt.left && pkt.left.length >= FFT_N) {
-          const mag = computeFftMag(pkt.left);
-          const showBins = 64; // 0..12 kHz focus
-          const bw = tw / showBins;
-          const grad = ctx.createLinearGradient(0, th, 0, 0);
-          grad.addColorStop(0, '#0ea5e9');
-          grad.addColorStop(0.55, '#10b981');
-          grad.addColorStop(1, '#f59e0b');
-          ctx.fillStyle = grad;
-          for (let i = 0; i < showBins; i++) {
-            const h = mag[i] * th * 0.92;
-            ctx.fillRect(i * bw + dpr, th - h, Math.max(1, bw - dpr * 2), h);
-          }
-        }
+      // Hz vertical gridlines
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'top';
+      const ticks = maxFreqKhz === 12 ? [0, 2, 4, 6, 8, 10, 12] : [0, 4, 8, 12, 16, 20, 24];
+      for (const khz of ticks) {
+        const x = padL + (khz / maxFreqKhz) * pw;
+        ctx.strokeStyle = '#1e293b';
+        ctx.beginPath(); ctx.moveTo(x, padT); ctx.lineTo(x, padT + ph); ctx.stroke();
+        ctx.fillStyle = '#64748b';
+        ctx.fillText(khz === 0 ? '0' : `${khz}k`, x, padT + ph + 2 * dpr);
       }
 
-      rafId = requestAnimationFrame(draw);
-    };
-    rafId = requestAnimationFrame(draw);
-    return () => cancelAnimationFrame(rafId);
-  }, [lastPcmRef]);
+      // Live FFT curve & bars
+      if (ringValidRef.current >= 128) {
+        const db = computeFftDb(ringLRef.current);
+        lastDbRef.current = db;
+        const grad = ctx.createLinearGradient(0, padT + ph, 0, padT);
+        grad.addColorStop(0, '#0ea5e966');
+        grad.addColorStop(0.55, '#10b98188');
+        grad.addColorStop(1, '#f59e0baa');
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.moveTo(padL, padT + ph);
+        for (let i = 0; i <= showBins && i < db.length; i++) {
+          const x = padL + (i / showBins) * pw;
+          const y = padT + ((0 - db[i]) / (0 - DB_FLOOR)) * ph;
+          ctx.lineTo(x, y);
+        }
+        ctx.lineTo(padL + pw, padT + ph);
+        ctx.closePath();
+        ctx.fill();
 
-  const buffered = Number(audioStats?.buffered_frames ?? audioStats?.queued_frames ?? 0);
-  const xruns = Number(audioStats?.xrun ?? audioStats?.xruns ?? 0);
-  const bufPct = Math.max(0, Math.min(100, (buffered / 4096) * 100));
+        ctx.strokeStyle = '#22d3ee';
+        ctx.lineWidth = 1.4 * dpr;
+        ctx.beginPath();
+        for (let i = 0; i <= showBins && i < db.length; i++) {
+          const x = padL + (i / showBins) * pw;
+          const y = padT + ((0 - db[i]) / (0 - DB_FLOOR)) * ph;
+          if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+        }
+        ctx.stroke();
+      }
+
+      // Held reference spectrum (dashed amber overlay for before/after filter comparison)
+      if (refDbRef.current) {
+        const rdb = refDbRef.current;
+        ctx.save();
+        ctx.setLineDash([4 * dpr, 3 * dpr]);
+        ctx.strokeStyle = '#f59e0b';
+        ctx.lineWidth = 1.4 * dpr;
+        ctx.beginPath();
+        for (let i = 0; i <= showBins && i < rdb.length; i++) {
+          const x = padL + (i / showBins) * pw;
+          const y = padT + ((0 - rdb[i]) / (0 - DB_FLOOR)) * ph;
+          if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+        }
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+  }, [lastPcmRef, maxFreqKhz]);
+
+  useEffect(() => {
+    drawAll();
+  }, [audioPcmCount, maxFreqKhz, hasRef, resizeTick, hdmiAudioEnabled, drawAll]);
+
+  const handleHoldRef = () => {
+    if (lastDbRef.current) {
+      refDbRef.current = lastDbRef.current.slice();
+    }
+    const pkt = lastPcmRef && lastPcmRef.current;
+    if (pkt && pkt.left && pkt.left.length > 32) {
+      const L = pkt.left;
+      let start = 0;
+      const limit = Math.min(L.length - 128, Math.floor(L.length / 2));
+      for (let i = 1; i < limit; i++) {
+        if (L[i - 1] <= 0 && L[i] > 0) { start = i; break; }
+      }
+      const span = Math.min(256, L.length - start);
+      refWaveRef.current = L.slice(start, start + span);
+    }
+    setHasRef(Boolean(refDbRef.current));
+  };
+
+  const handleClearRef = () => {
+    refDbRef.current = null;
+    refWaveRef.current = null;
+    setHasRef(false);
+  };
+
+  const alsaBuf = Number(audioStats?.buffered_frames ?? audioStats?.queued_frames ?? 0);
+  const alsaXruns = Number(audioStats?.xrun ?? audioStats?.xruns ?? 0);
+  const alsaPct = Math.max(0, Math.min(100, (alsaBuf / 4096) * 100));
+
+  const brAvail = Number(brAudio?.avail ?? 0);
+  const brUr = Number(brAudio?.underruns ?? 0);
+  const brTrim = Number(brAudio?.trims ?? 0);
+  const brDrop = Number(brAudio?.drops ?? 0);
+  const brHasIssue = brUr > 0 || brTrim > 0 || brDrop > 0;
+  const brPct = Math.max(0, Math.min(100, (brAvail / 16384) * 100));
+
+  const pill = (ok, label, warnCol = '#ef4444') =>
+    React.createElement('span', {
+      style: {
+        padding: '1px 5px', borderRadius: '4px', fontSize: '9px', fontFamily: 'monospace',
+        border: `1px solid ${ok ? '#10b981' : warnCol}`,
+        background: ok ? '#10b98122' : `${warnCol}22`,
+        color: ok ? '#34d399' : (warnCol === '#f59e0b' ? '#fbbf24' : '#f87171'),
+      }
+    }, label);
+
+  const btn = (active, color = '#38bdf8') => ({
+    padding: '1px 6px', fontSize: '9px', fontWeight: 600, borderRadius: '4px',
+    border: `1px solid ${active ? color : '#334155'}`,
+    background: active ? `${color}26` : '#1e293b',
+    color: active ? color : '#cbd5e1',
+    cursor: 'pointer',
+  });
+
+  const inOutText = tlm
+    ? (tlm.has_ext_input
+      ? `IN→OUT RMS:${fmt(tlm.in?.rms_l_dbfs, 1)}→${fmt(tlm.out?.rms_l_dbfs, 1)}dB  HFx${fmt(tlm.diff?.hf_ratio_change, 2)}  BYP:${tlm.regs?.bypass ? (tlm.diff?.bypass_max_abs_err ?? '-') : 'OFF'}`
+      : `OUT RMS:${fmt(tlm.out?.rms_l_dbfs, 1)}dB  PK:${fmt(tlm.out?.peak_l, 2)}  HF:${fmt(tlm.out?.hf_energy_ratio, 3)}  JMP:${fmt(tlm.out?.max_step_jump, 3)}`)
+    : 'Telemetry: waiting...';
 
   return React.createElement('div', {
     style: {
-      height: '100%', display: 'flex', flexDirection: 'column', gap: '8px', padding: '10px',
-      background: '#0f172a', color: '#e2e8f0', fontFamily: 'Inter, system-ui, sans-serif', fontSize: '12px',
+      height: '100%', display: 'flex', flexDirection: 'column', gap: '5px', padding: '8px 10px',
+      background: '#0f172a', color: '#e2e8f0', fontFamily: 'Inter, system-ui, sans-serif', fontSize: '11px',
     }
   },
-    React.createElement('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '6px' } },
-      React.createElement('span', { style: { fontWeight: 700, fontSize: '13px', color: '#22d3ee' } }, 'SoundLab Scope & Spectrum'),
-      React.createElement('div', { style: { display: 'flex', gap: '5px', fontSize: '10px', fontFamily: 'monospace' } },
-        React.createElement('span', {
-          style: {
-            padding: '2px 6px', borderRadius: '4px',
-            border: `1px solid ${hdmiAudioEnabled ? '#10b981' : '#475569'}`,
-            background: hdmiAudioEnabled ? '#10b98122' : '#1e293b',
-            color: hdmiAudioEnabled ? '#34d399' : '#94a3b8',
-          }
-        }, hdmiAudioEnabled ? 'AUDIO: ON' : 'AUDIO: OFF'),
-        React.createElement('span', {
-          style: {
-            padding: '2px 6px', borderRadius: '4px',
-            border: `1px solid ${xruns ? '#ef4444' : '#10b981'}`,
-            background: xruns ? '#ef444422' : '#10b98122',
-            color: xruns ? '#f87171' : '#34d399',
-          }
-        }, `XRUN: ${xruns}`),
-        React.createElement('span', { style: { padding: '2px 6px', borderRadius: '4px', border: '1px solid #334155', background: '#1e293b', color: '#cbd5e1' } }, `PKT: ${audioPcmCount}`)
+    // Header
+    React.createElement('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '4px' } },
+      React.createElement('span', { style: { fontWeight: 700, fontSize: '12px', color: '#22d3ee' } }, 'SoundLab Scope & Spectrum'),
+      React.createElement('div', { style: { display: 'flex', gap: '4px', alignItems: 'center', flexWrap: 'wrap' } },
+        React.createElement('button', { style: btn(hasRef, '#f59e0b'), onClick: handleHoldRef, title: 'Capture current spectrum & waveform as amber dashed reference' }, hasRef ? 'Update Ref' : 'Hold Ref'),
+        hasRef && React.createElement('button', { style: btn(false, '#64748b'), onClick: handleClearRef }, 'Clr Ref'),
+        React.createElement('button', { style: btn(maxFreqKhz === 12), onClick: () => setMaxFreqKhz((k) => (k === 12 ? 24 : 12)) }, `0–${maxFreqKhz}k`),
+        pill(hdmiAudioEnabled, hdmiAudioEnabled ? 'AUDIO:ON' : 'AUDIO:OFF', '#475569'),
+        pill(alsaXruns === 0, `XRUN:${alsaXruns}`),
+        brAudio && pill(!brHasIssue, `BR:${brUr}/${brTrim}`, '#f59e0b'),
+        React.createElement('span', { style: { padding: '1px 5px', borderRadius: '4px', fontSize: '9px', fontFamily: 'monospace', border: '1px solid #334155', background: '#1e293b', color: '#cbd5e1' } }, `PKT:${audioPcmCount}`)
       )
     ),
 
+    // Compact IN->OUT / OUT summary bar
+    React.createElement('div', {
+      style: {
+        fontSize: '9px', fontFamily: 'monospace', color: '#94a3b8',
+        background: '#1e293b', border: '1px solid #334155', borderRadius: '4px',
+        padding: '2px 6px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis',
+      }
+    }, inOutText),
+
     // Oscilloscope
     React.createElement('div', { style: { flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', gap: '2px' } },
-      React.createElement('div', { style: { fontSize: '10px', color: '#94a3b8', display: 'flex', justifyContent: 'space-between', flexShrink: 0 } },
-        React.createElement('span', null, 'WAVEFORM (L: Cyan / R: Amber, Zero-Cross Trigger)'),
-        React.createElement('span', { style: { fontFamily: 'monospace' } }, hasAlsa ? 'ALSA 48kHz / S16_LE / 2ch' : 'No ALSA')
+      React.createElement('div', { style: { fontSize: '9px', color: '#94a3b8', display: 'flex', justifyContent: 'space-between', flexShrink: 0 } },
+        React.createElement('span', null, 'WAVEFORM (L: Cyan / R: Purple / Ref: Amber dashed)'),
+        React.createElement('span', { style: { fontFamily: 'monospace' } }, hasAlsa ? '48kHz / S16_LE / 2ch' : 'No ALSA')
       ),
-      React.createElement('div', { style: { flex: 1, minHeight: '60px', position: 'relative', overflow: 'hidden', borderRadius: '5px', border: '1px solid #334155', background: '#020617' } },
+      React.createElement('div', { ref: waveWrapRef, style: { flex: 1, minHeight: '56px', position: 'relative', overflow: 'hidden', borderRadius: '5px', border: '1px solid #334155', background: '#020617' } },
         React.createElement('canvas', { ref: waveCanvasRef, style: { position: 'absolute', inset: 0, width: '100%', height: '100%', display: 'block' } })
       )
     ),
 
-    // FFT Spectrum
+    // 1024-pt FFT Spectrum
     React.createElement('div', { style: { flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', gap: '2px' } },
-      React.createElement('div', { style: { fontSize: '10px', color: '#94a3b8', flexShrink: 0 } }, 'SPECTRUM (256-pt Hann FFT, 0–12 kHz)'),
-      React.createElement('div', { style: { flex: 1, minHeight: '60px', position: 'relative', overflow: 'hidden', borderRadius: '5px', border: '1px solid #334155', background: '#020617' } },
+      React.createElement('div', { style: { fontSize: '9px', color: '#94a3b8', display: 'flex', justifyContent: 'space-between', flexShrink: 0 } },
+        React.createElement('span', null, `SPECTRUM (1024-pt Hann FFT, 46.9 Hz/bin, 0–${maxFreqKhz} kHz, dBFS)`),
+        hasRef && React.createElement('span', { style: { color: '#fbbf24', fontFamily: 'monospace' } }, '--- REF')
+      ),
+      React.createElement('div', { ref: fftWrapRef, style: { flex: 1, minHeight: '64px', position: 'relative', overflow: 'hidden', borderRadius: '5px', border: '1px solid #334155', background: '#020617' } },
         React.createElement('canvas', { ref: fftCanvasRef, style: { position: 'absolute', inset: 0, width: '100%', height: '100%', display: 'block' } })
       )
     ),
 
-    // Buffer fill bar
-    React.createElement('div', { style: { display: 'flex', flexDirection: 'column', gap: '3px' } },
-      React.createElement('div', { style: { display: 'flex', justifyContent: 'space-between', fontSize: '10px', fontFamily: 'monospace', color: '#94a3b8' } },
-        React.createElement('span', null, 'ALSA Playback Buffer'),
-        React.createElement('span', null, `${buffered} frames (${(buffered / 48).toFixed(1)} ms)`)
+    // Dual buffer health bars (C-Shim ALSA vs Browser AudioWorklet)
+    React.createElement('div', { style: { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px', flexShrink: 0 } },
+      React.createElement('div', { style: { display: 'flex', flexDirection: 'column', gap: '2px' } },
+        React.createElement('div', { style: { display: 'flex', justifyContent: 'space-between', fontSize: '9px', fontFamily: 'monospace', color: alsaXruns ? '#f87171' : '#94a3b8' } },
+          React.createElement('span', null, 'C-Shim ALSA'),
+          React.createElement('span', null, `${alsaBuf}f (${(alsaBuf / 48).toFixed(1)}ms)`)
+        ),
+        React.createElement('div', { style: { height: '6px', background: '#1e293b', borderRadius: '3px', overflow: 'hidden', border: '1px solid #334155' } },
+          React.createElement('div', { style: { width: `${alsaPct}%`, height: '100%', background: alsaXruns ? '#ef4444' : '#22d3ee', transition: 'width 120ms linear' } })
+        )
       ),
-      React.createElement('div', { style: { height: '7px', background: '#1e293b', borderRadius: '4px', overflow: 'hidden', border: '1px solid #334155' } },
-        React.createElement('div', { style: { width: `${bufPct}%`, height: '100%', background: xruns ? '#ef4444' : '#22d3ee', transition: 'width 120ms linear' } })
+      React.createElement('div', { style: { display: 'flex', flexDirection: 'column', gap: '2px' } },
+        React.createElement('div', { style: { display: 'flex', justifyContent: 'space-between', fontSize: '9px', fontFamily: 'monospace', color: brHasIssue ? '#fbbf24' : '#94a3b8' } },
+          React.createElement('span', null, `Browser WK (UR:${brUr} TR:${brTrim} DR:${brDrop})`),
+          React.createElement('span', null, `${brAvail}f (${(brAvail / 48).toFixed(1)}ms)`)
+        ),
+        React.createElement('div', { style: { height: '6px', background: '#1e293b', borderRadius: '3px', overflow: 'hidden', border: '1px solid #334155' } },
+          React.createElement('div', { style: { width: `${brPct}%`, height: '100%', background: brHasIssue ? '#f59e0b' : '#10b981', transition: 'width 120ms linear' } })
+        )
       )
     )
   );

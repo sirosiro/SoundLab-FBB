@@ -48,11 +48,19 @@ function compactSnapshot(tlm, tag = 'auto', brAudio = null) {
   const o = tlm.out || {};
   const i = tlm.in || {};
   const d = tlm.diff || {};
+  const hasExt = Boolean(tlm.has_ext_input);
+  const ctrlFlags =
+    (r.src_select ? 1 : 0) |
+    (r.bypass ? 2 : 0) |
+    (r.wave_gate ? 4 : 0) |
+    (r.ext_pause ? 8 : 0);
   return {
     ts: new Date().toISOString().slice(11, 23),
     tag,
     play_state: tlm.play_state,
     src: r.src_select ? 'EXT' : `SYNTH(${WAVES[r.osc_wave & 3] || '?'} ${r.osc_freq_hz}Hz)`,
+    ctrl_flags_hex: `0x${ctrlFlags.toString(16).toUpperCase().padStart(2, '0')}`,
+    ext_pause: Boolean(r.ext_pause),
     bypass: Boolean(r.bypass),
     drive_x: Number(((r.drive_q8 || 0) / 256).toFixed(2)),
     soft_clip: Boolean(r.soft_clip),
@@ -71,7 +79,7 @@ function compactSnapshot(tlm, tag = 'auto', brAudio = null) {
     br_trims: brAudio ? (brAudio.trims ?? 0) : null,
     br_drops: brAudio ? (brAudio.drops ?? 0) : null,
     src_buf_f: tlm.src_buffered_frames || 0,
-    has_ext: Boolean(tlm.has_ext_input),
+    has_ext: hasExt,
     out_peak_l: o.peak_l,
     out_rms_db: o.rms_l_dbfs,
     out_dc_l: o.dc_offset_l,
@@ -81,12 +89,13 @@ function compactSnapshot(tlm, tag = 'auto', brAudio = null) {
     out_est_hz: o.est_freq_hz,
     out_clips: o.clipped_samples,
     out_uniq: o.unique_levels_l,
-    in_rms_db: i.rms_l_dbfs,
-    in_hf: i.hf_energy_ratio,
-    in_uniq: i.unique_levels_l,
-    bypass_max_err: r.bypass ? d.bypass_max_abs_err : null,
-    gain_ratio: d.gain_ratio_rms,
-    hf_change: d.hf_ratio_change,
+    // Set input metrics to null when not measured (Built-in Synth mode) to avoid false AI readings
+    in_rms_db: hasExt ? i.rms_l_dbfs : null,
+    in_hf: hasExt ? i.hf_energy_ratio : null,
+    in_uniq: hasExt ? i.unique_levels_l : null,
+    bypass_max_err: (hasExt && r.bypass) ? d.bypass_max_abs_err : null,
+    gain_ratio: hasExt ? d.gain_ratio_rms : null,
+    hf_change: hasExt ? d.hf_ratio_change : null,
   };
 }
 
@@ -386,6 +395,7 @@ export default function SoundLabAiPane() {
 
   const tlmRef = useRef(null);
   const brAudioRef = useRef(null);
+  const prevBrCountsRef = useRef({ ur: 0, tr: 0, dr: 0 });
   const lastSigRef = useRef('');
   const lastAutoTsRef = useRef(0);
   const abortRef = useRef(null);
@@ -411,7 +421,26 @@ export default function SoundLabAiPane() {
   };
 
   useEffect(() => { tlmRef.current = tlm; }, [tlm]);
-  useEffect(() => { brAudioRef.current = brAudio; }, [brAudio]);
+  useEffect(() => {
+    brAudioRef.current = brAudio;
+    if (!brAudio) return;
+    const ur = Number(brAudio.underruns || 0);
+    const tr = Number(brAudio.trims || 0);
+    const dr = Number(brAudio.drops || 0);
+    const prev = prevBrCountsRef.current;
+    let evtTag = '';
+    if (ur > prev.ur) evtTag = 'underrun';
+    else if (tr > prev.tr) evtTag = 'trim';
+    else if (dr > prev.dr) evtTag = 'drop';
+    prevBrCountsRef.current = { ur, tr, dr };
+    if (evtTag && tlmRef.current && tlmRef.current.regs && tlmRef.current.out) {
+      const snap = compactSnapshot(tlmRef.current, evtTag, brAudio);
+      setTrace((list) => {
+        const next = list.concat(snap);
+        return next.length > MAX_TRACE ? next.slice(next.length - MAX_TRACE) : next;
+      });
+    }
+  }, [brAudio]);
 
   useEffect(() => {
     let active = true;
@@ -530,7 +559,8 @@ export default function SoundLabAiPane() {
         '- Bitcrusher bit-depth check: compare out_uniq vs in_uniq (lower bc_bits reduces unique quantization levels).',
         '- Spike/glitch check: out_max_jmp is max(|s[i]-s[i-1]|)/32768. Smooth Sine 220Hz should have out_max_jmp < 0.04; unexpected jumps indicate overflow/sign bugs unless Saw/Square/Bitcrusher is active.',
         '- Drive check: drive_x > 1.0 raises RMS/harmonics and can cause clipping (out_clips > 0) especially when soft_clip==false.',
-        '- Always verify BOTH C-Shim xrun==0 AND browser AudioWorklet br_underrun==0 / br_trims==0 / br_drops==0. Even when out_max_jmp is smooth and xrun==0, br_underrun>0 or br_trims>0 means audible periodic dropouts/clicks at the browser playback buffer (e.g., clock drift or CPU stall).',
+        '- When has_ext==false (Built-in Synth mode), in_rms_db/in_hf/in_uniq/gain_ratio/hf_change are null because input is generated inside RTL (NOT silent/static input!). Never interpret null in_* metrics as a static sine wave or error.',
+        '- Check BOTH C-Shim xrun AND browser AudioWorklet br_underrun==0 / br_trims==0 / br_drops==0. Even when out_max_jmp is smooth and xrun==0, br_underrun>0 or br_trims>0 means audible periodic dropouts/clicks at the browser playback buffer (e.g., clock drift or CPU stall).',
         '- Respond concisely in Japanese using clean Markdown (### 判定, ### 根拠, ### 次の操作).',
       ].join('\n'),
     };
@@ -684,7 +714,9 @@ export default function SoundLabAiPane() {
         metricCell('HZ', tlm ? `${fmt(o.est_freq_hz, 0)}` : '-'),
         metricCell('UNIQ', tlm ? String(o.unique_levels_l ?? '-') : '-'),
         metricCell('BYP', tlm && tlm.has_ext_input && tlm.regs?.bypass ? String(d.bypass_max_abs_err ?? '-') : 'N/A'),
+        metricCell('ALSA', tlm ? `${tlm.alsa_delay_frames || 0}f` : '-'),
         metricCell('BR', brAudio ? `UR${brAudio.underruns || 0}/${brAudio.avail || 0}f` : '-'),
+        metricCell('SRC', tlm ? (tlm.has_ext_input ? `${tlm.src_buffered_frames || 0}f` : 'SYNTH') : '-'),
         metricCell('TR', `${trace.length}/${MAX_TRACE}`)
       )
     ),

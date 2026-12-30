@@ -1019,6 +1019,10 @@ static int run_interactive_loop(volatile uint32_t *dma, volatile uint32_t *ctrl,
         .master_gain = 180u,
         .soft_clip = 1u
     };
+    /* Clear input u-dma-buf once at startup (never memset audio_dst before S2MM DMA) */
+    memset(src_buf, 0, g_src_size);
+    udmabuf_sync(UDMABUF_SRC_DEV, false, 0u, (uint32_t)g_src_size, DMA_TO_DEVICE);
+
     reset_dsp_rtl(ctrl);
     apply_dsp_cfg(ctrl, &def);
     mmio_write(ctrl, REG_SRC_WR_POS, 0u);
