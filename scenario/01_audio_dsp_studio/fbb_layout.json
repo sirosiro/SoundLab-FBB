@@ -23,9 +23,9 @@
                                 "views": [
                                     "registerMonitor",
                                     "dtsVisualizer",
-                                    "transactionLogger"
+                                    "sl-sweep-pane"
                                 ],
-                                "activeView": "registerMonitor",
+                                "activeView": "sl-sweep-pane",
                                 "id": "2"
                             },
                             "size": 771
@@ -140,13 +140,13 @@
             },
             "title": "DTS Visualizer"
         },
-        "transactionLogger": {
-            "id": "transactionLogger",
-            "contentComponent": "transactionLogger",
+        "sl-sweep-pane": {
+            "id": "sl-sweep-pane",
+            "contentComponent": "sl-sweep-pane",
             "params": {
-                "_componentName": "transactionLogger"
+                "_componentName": "sl-sweep-pane"
             },
-            "title": "Transaction Logger"
+            "title": "SoundLab Sweep & Bode"
         },
         "sl-scope-pane": {
             "id": "sl-scope-pane",
@@ -208,7 +208,7 @@
             "title": "Chaos & Fault Injection"
         }
     },
-    "activeGroup": "2",
+    "activeGroup": "6",
     "_fbb_pane_state": {
         "tracer": {
             "selectedGroup": "ALL",
@@ -258,7 +258,7 @@
         },
         "hdmi": {
             "fps": 20,
-            "audio": false
+            "audio": true
         }
     }
 }
