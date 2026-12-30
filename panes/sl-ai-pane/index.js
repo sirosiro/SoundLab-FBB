@@ -43,7 +43,7 @@ function cfgSignature(tlm) {
   ].join(':');
 }
 
-function compactSnapshot(tlm, tag = 'auto') {
+function compactSnapshot(tlm, tag = 'auto', brAudio = null) {
   const r = tlm.regs || {};
   const o = tlm.out || {};
   const i = tlm.in || {};
@@ -65,6 +65,11 @@ function compactSnapshot(tlm, tag = 'auto') {
     mgain_pct: Math.round(((r.master_gain_q8 || 0) / 256) * 100),
     xrun: tlm.xrun_cnt || 0,
     alsa_delay_f: tlm.alsa_delay_frames || 0,
+    br_buf_f: brAudio ? (brAudio.avail ?? 0) : null,
+    br_primed: brAudio ? Boolean(brAudio.primed) : null,
+    br_underrun: brAudio ? (brAudio.underruns ?? 0) : null,
+    br_trims: brAudio ? (brAudio.trims ?? 0) : null,
+    br_drops: brAudio ? (brAudio.drops ?? 0) : null,
     src_buf_f: tlm.src_buffered_frames || 0,
     has_ext: Boolean(tlm.has_ext_input),
     out_peak_l: o.peak_l,
@@ -85,7 +90,7 @@ function compactSnapshot(tlm, tag = 'auto') {
   };
 }
 
-function evaluateSanityChecks(tlm) {
+function evaluateSanityChecks(tlm, brAudio = null) {
   if (!tlm || !tlm.regs || !tlm.out) return [];
   const r = tlm.regs;
   const o = tlm.out;
@@ -126,10 +131,20 @@ function evaluateSanityChecks(tlm) {
     level: (tlm.xrun_cnt || 0) === 0 ? 'pass' : 'warn',
     text: `XRUN: ${tlm.xrun_cnt || 0}`,
   });
+  if (brAudio && (brAudio.primed || brAudio.underruns > 0 || brAudio.trims > 0 || brAudio.drops > 0)) {
+    const hasIssue = (brAudio.underruns || 0) > 0 || (brAudio.trims || 0) > 0 || (brAudio.drops || 0) > 0;
+    checks.push({
+      key: 'BR_AUDIO',
+      level: hasIssue ? 'warn' : 'pass',
+      text: hasIssue
+        ? `BR UR:${brAudio.underruns || 0}/TR:${brAudio.trims || 0}`
+        : `BR OK (${brAudio.avail || 0}f)`,
+    });
+  }
   return checks;
 }
 
-function buildMarkdownBundle(tlm, trace, regHistCount) {
+function buildMarkdownBundle(tlm, trace, regHistCount, brAudio = null) {
   const lines = [
     '# SoundLab-FBB Audio DSP Telemetry & Trace Bundle',
     '',
@@ -139,16 +154,16 @@ function buildMarkdownBundle(tlm, trace, regHistCount) {
     '',
     '## Latest Snapshot',
     '```json',
-    JSON.stringify(tlm ? compactSnapshot(tlm, 'latest') : null, null, 2),
+    JSON.stringify(tlm ? compactSnapshot(tlm, 'latest', brAudio) : null, null, 2),
     '```',
     '',
     '## Parameter & Signal Trace',
-    '| Time | Tag | Src | Byp | Drive | LPF | Bits/Hold | Dly(ms/fb/mix) | RMS(dB) | HF(L2) | MaxJmp | RepAdj | Clips | BypassErr | XRUN |',
-    '|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|',
+    '| Time | Tag | Src | Byp | Drive | LPF | Bits/Hold | Dly(ms/fb/mix) | RMS(dB) | HF(L2) | MaxJmp | RepAdj | Clips | BypassErr | XRUN | BrUR |',
+    '|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|',
   ];
   for (const s of trace.slice(-25)) {
     lines.push(
-      `| ${s.ts} | ${s.tag} | ${s.src} | ${s.bypass ? 'ON' : 'OFF'} | ${s.drive_x}x | ${s.lpf_alpha} | ${s.bc_bits}b/${s.bc_hold}x | ${s.dly_ms}/${s.dly_fb_pct}%/${s.dly_mix_pct}% | ${fmt(s.out_rms_db, 1)} | ${s.has_ext ? fmt(s.hf_change, 2) : fmt(s.out_hf, 3)} | ${fmt(s.out_max_jmp, 3)} | ${Math.round((s.out_rep_adj || 0) * 100)}% | ${s.out_clips ?? 0} | ${s.has_ext && s.bypass ? (s.bypass_max_err ?? '-') : '-'} | ${s.xrun} |`
+      `| ${s.ts} | ${s.tag} | ${s.src} | ${s.bypass ? 'ON' : 'OFF'} | ${s.drive_x}x | ${s.lpf_alpha} | ${s.bc_bits}b/${s.bc_hold}x | ${s.dly_ms}/${s.dly_fb_pct}%/${s.dly_mix_pct}% | ${fmt(s.out_rms_db, 1)} | ${s.has_ext ? fmt(s.hf_change, 2) : fmt(s.out_hf, 3)} | ${fmt(s.out_max_jmp, 3)} | ${Math.round((s.out_rep_adj || 0) * 100)}% | ${s.out_clips ?? 0} | ${s.has_ext && s.bypass ? (s.bypass_max_err ?? '-') : '-'} | ${s.xrun} | ${s.br_underrun ?? '-'} |`
     );
   }
   return lines.join('\n');
@@ -351,6 +366,8 @@ export default function SoundLabAiPane() {
   const React = window.React || window.FBB?.React;
   const { useState, useEffect, useRef } = window.FBB?.hooks || React;
   const wsTelemetry = window.FBB?.useScenarioTelemetry ? window.FBB.useScenarioTelemetry() : null;
+  const dashboard = window.FBB?.useDashboard ? window.FBB.useDashboard() : null;
+  const brAudio = dashboard?.audioPlayerStats || null;
 
   const [fallbackTlm, setFallbackTlm] = useState(null);
   const tlm = (wsTelemetry && wsTelemetry.schema === 'soundlab-dsp-telemetry/v1') ? wsTelemetry : fallbackTlm;
@@ -368,12 +385,33 @@ export default function SoundLabAiPane() {
   const [copyStatus, setCopyStatus] = useState('');
 
   const tlmRef = useRef(null);
+  const brAudioRef = useRef(null);
   const lastSigRef = useRef('');
   const lastAutoTsRef = useRef(0);
   const abortRef = useRef(null);
   const chatEndRef = useRef(null);
+  const isComposingRef = useRef(false);
+  const lastCompositionEndRef = useRef(0);
+
+  // Cross-browser Japanese IME composition guard (Chrome/Firefox/Edge + macOS Safari WebKit)
+  const imeCompositionProps = {
+    onCompositionStart: () => { isComposingRef.current = true; },
+    onCompositionEnd: () => {
+      isComposingRef.current = false;
+      lastCompositionEndRef.current = Date.now();
+    },
+  };
+  const isImeComposing = (e) => {
+    if (e.nativeEvent?.isComposing || e.isComposing) return true;
+    if (e.keyCode === 229 || e.which === 229 || e.nativeEvent?.keyCode === 229) return true;
+    if (isComposingRef.current) return true;
+    // macOS Safari WebKit fires compositionend immediately before the confirming Enter keydown
+    if (Date.now() - lastCompositionEndRef.current < 80) return true;
+    return false;
+  };
 
   useEffect(() => { tlmRef.current = tlm; }, [tlm]);
+  useEffect(() => { brAudioRef.current = brAudio; }, [brAudio]);
 
   useEffect(() => {
     let active = true;
@@ -409,7 +447,7 @@ export default function SoundLabAiPane() {
     if (changed || periodic || !lastSigRef.current) {
       lastSigRef.current = sig;
       lastAutoTsRef.current = now;
-      const snap = compactSnapshot(tlm, changed ? 'param' : (tlm.play_state ? 'auto' : 'idle'));
+      const snap = compactSnapshot(tlm, changed ? 'param' : (tlm.play_state ? 'auto' : 'idle'), brAudioRef.current);
       setTrace((prev) => {
         const next = prev.concat(snap);
         return next.length > MAX_TRACE ? next.slice(next.length - MAX_TRACE) : next;
@@ -439,14 +477,14 @@ export default function SoundLabAiPane() {
 
   const handleSnapshotNow = () => {
     if (!tlmRef.current) return;
-    const snap = compactSnapshot(tlmRef.current, 'manual');
+    const snap = compactSnapshot(tlmRef.current, 'manual', brAudioRef.current);
     setTrace((prev) => prev.concat(snap).slice(-MAX_TRACE));
     flashCopyStatus('Snapped');
   };
 
   const handleCopyMd = async () => {
     const regCount = await fetchRegHistoryCount();
-    const md = buildMarkdownBundle(tlmRef.current, trace, regCount);
+    const md = buildMarkdownBundle(tlmRef.current, trace, regCount, brAudioRef.current);
     const ok = await copyTextSafe(md);
     flashCopyStatus(ok ? 'Copied MD!' : 'Copy Failed');
   };
@@ -454,7 +492,7 @@ export default function SoundLabAiPane() {
   const handleCopyJson = async () => {
     const payload = {
       captured_at: new Date().toISOString(),
-      latest: tlmRef.current ? compactSnapshot(tlmRef.current, 'latest') : null,
+      latest: tlmRef.current ? compactSnapshot(tlmRef.current, 'latest', brAudioRef.current) : null,
       trace,
     };
     const ok = await copyTextSafe(JSON.stringify(payload, null, 2));
@@ -463,7 +501,7 @@ export default function SoundLabAiPane() {
 
   const handleExportMd = async () => {
     const regCount = await fetchRegHistoryCount();
-    const md = buildMarkdownBundle(tlmRef.current, trace, regCount);
+    const md = buildMarkdownBundle(tlmRef.current, trace, regCount, brAudioRef.current);
     const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -492,14 +530,14 @@ export default function SoundLabAiPane() {
         '- Bitcrusher bit-depth check: compare out_uniq vs in_uniq (lower bc_bits reduces unique quantization levels).',
         '- Spike/glitch check: out_max_jmp is max(|s[i]-s[i-1]|)/32768. Smooth Sine 220Hz should have out_max_jmp < 0.04; unexpected jumps indicate overflow/sign bugs unless Saw/Square/Bitcrusher is active.',
         '- Drive check: drive_x > 1.0 raises RMS/harmonics and can cause clipping (out_clips > 0) especially when soft_clip==false.',
-        '- Always verify xrun==0 for real-time health.',
+        '- Always verify BOTH C-Shim xrun==0 AND browser AudioWorklet br_underrun==0 / br_trims==0 / br_drops==0. Even when out_max_jmp is smooth and xrun==0, br_underrun>0 or br_trims>0 means audible periodic dropouts/clicks at the browser playback buffer (e.g., clock drift or CPU stall).',
         '- Respond concisely in Japanese using clean Markdown (### 判定, ### 根拠, ### 次の操作).',
       ].join('\n'),
     };
 
     const ctxBlock = attachTrace
       ? '\n\n---\n### Telemetry Context\n' +
-        'Latest snapshot:\n```json\n' + JSON.stringify(latest ? compactSnapshot(latest, 'latest') : null) + '\n```\n' +
+        'Latest snapshot:\n```json\n' + JSON.stringify(latest ? compactSnapshot(latest, 'latest', brAudioRef.current) : null) + '\n```\n' +
         (trace.length > 0 ? 'Recent trace (oldest→newest, last 10):\n```json\n' + JSON.stringify(trace.slice(-10)) + '\n```\n' : '')
       : '';
 
@@ -581,7 +619,7 @@ export default function SoundLabAiPane() {
     }
   };
 
-  const checks = evaluateSanityChecks(tlm);
+  const checks = evaluateSanityChecks(tlm, brAudio);
   const o = tlm?.out || {};
   const d = tlm?.diff || {};
   const badgeStyle = (level) => {
@@ -646,6 +684,7 @@ export default function SoundLabAiPane() {
         metricCell('HZ', tlm ? `${fmt(o.est_freq_hz, 0)}` : '-'),
         metricCell('UNIQ', tlm ? String(o.unique_levels_l ?? '-') : '-'),
         metricCell('BYP', tlm && tlm.has_ext_input && tlm.regs?.bypass ? String(d.bypass_max_abs_err ?? '-') : 'N/A'),
+        metricCell('BR', brAudio ? `UR${brAudio.underruns || 0}/${brAudio.avail || 0}f` : '-'),
         metricCell('TR', `${trace.length}/${MAX_TRACE}`)
       )
     ),
@@ -727,8 +766,10 @@ export default function SoundLabAiPane() {
         placeholder: ollama.available ? '自由に質問を入力（Enter送信 / Shift+Enter改行）例: LPFを下げたとき高域が落ちているか確認して' : 'Ollama 未接続',
         disabled: !ollama.available,
         onChange: (e) => setPrompt(e.target.value),
+        ...imeCompositionProps,
         onKeyDown: (e) => {
           if (e.key === 'Enter' && !e.shiftKey) {
+            if (isImeComposing(e)) return;
             e.preventDefault();
             if (!streaming && prompt.trim()) runOllamaQuery(prompt);
           }

@@ -8,7 +8,7 @@
 - **単一データパス（Unified AXI4-Stream DSP）**: 内蔵波形ジェネレータ（`SRC_SELECT=0`）と外部メディア入力（`SRC_SELECT=1`）は、同一の Verilator 固定小数点パイプライン（`Drive/Saturation → LPF → Bitcrusher → Delay → Master Gain → Bypass Mux`）を通過します。
 - **Single Source of Truth**: UI スライダー状態は `dsp_ctrl0`（UIO）の共有メモリレジスタを唯一の正とし、ページリロードや Time-Travel 再生時にも `useRegisters().effectiveRegisters` と同期します。
 - **Day-1 外部メディア読込（`ffmpeg` 不要）**: ブラウザ標準の `AudioContext({ sampleRate: 48000 }).decodeAudioData()` で MP4 / WebM / MOV / MP3 / M4A / WAV から `48 kHz / S16_LE / 2ch` PCM を抽出し、`audio_src`（`64 KiB` SPSC リングバッファ）へ転送します。
-- **DSP テレメトリ & ローカル AI 解析**: `main.c` が入出力比較メトリクスを F-BB 標準契約 `/tmp/fbb_scenario_telemetry.json`（`soundlab-dsp-telemetry/v1`）へ原子的に出力し、`sl-ai-pane` が `useScenarioTelemetry()` で受信・トレース記録（最大 60 件）し、既存の `GET /api/ai/status` / `POST /api/ai/chat` 経由でローカル Ollama 解析および Markdown エクスポートを行います。
+- **DSP テレメトリ & ローカル AI 解析**: `main.c` が入出力比較メトリクスを F-BB 標準契約 `/tmp/fbb_scenario_telemetry.json`（`soundlab-dsp-telemetry/v1`）へ原子的に出力し、`sl-ai-pane` が `useScenarioTelemetry()` で受信・トレース記録（最大 60 件）し、`useDashboard().audioPlayerStats`（ブラウザ `AudioWorklet` 側の `avail`, `underruns`, `trims`, `drops`）と併せて既存の `GET /api/ai/status` / `POST /api/ai/chat` 経由でローカル Ollama 解析および Markdown エクスポートを行います。
 
 ## 2. ハードウェア構成（DTS / GTR）
 - `gpio0` (`/dev/uio1`, `0x40004000`): 汎用 GPIO
