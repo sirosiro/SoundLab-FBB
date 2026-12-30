@@ -28,6 +28,7 @@ flowchart TB
         MEDIA["sl-media-pane\n評価信号 (Noise/Sweep/Impulse) / MP4"]
         SCOPE["sl-scope-pane\n1024-pt FFT・Hold Ref・二重バッファ監視"]
         AI["sl-ai-pane\nテレメトリ / トレース / Ollama 解析"]
+        SWEEP["sl-sweep-pane\nボード線図 / スイープ / SQNR・THD"]
     end
 
     subgraph FW["実機透過ファームウェア (main.c / /dev/mem 不使用)"]
@@ -149,11 +150,12 @@ flowchart LR
 | **Test 5: Delay + `RESET_DSP`** | 正負バイポーラ入力・フィードバック（`len=128, fb=160, mix=128`）およびリセット後の残響消去 | 処理中・リセット後ともビット完全一致 |
 | **Test 6: 内蔵波形 + `ALSA` + DMA 検査** | 4 波形（Saw/Square/Sine/Triangle）で `ALSA` へ出力（計 `2,048` フレーム）しキャッシュ同期違反を確認 | ビット完全一致 ＋ `ZERO_VIOLATIONS` |
 
-### 2. 対話型評価（`fbb lab` / 4 つの DPPA ペイン）
+### 2. 対話型評価（`fbb lab` / 5 つの DPPA ペイン）
 - **`sl-rack-pane` (SoundLab DSP Rack)**: `dsp_ctrl0` レジスタの操作（生値・Hex・Q8.8 併記、`EXT_PAUSE` 保持）、ソース切替、Bypass、Reset DSP、単体検証 `Verify` 6 種＋音色 `Color` 4 種プリセット、`20〜4000 Hz` 基準周波数、Time-Travel 中の Read-Only インターロック
 - **`sl-media-pane` (SoundLab Media & Test Signals)**: 評価用テスト信号（`Noise` / `Sweep` / `Impulse` / `Demo Arp`）およびローカル MP4 / MP3 / WAV（`decodeAudioData(48kHz)`、`ffmpeg` 不要）の `audio_src` 投入、リングバッファ水位表示（`SRC_WR_POS - SRC_RD_POS`）、再生 / 停止 / シーク / ループ、ミュート済み `<video>` 同期表示、Time-Travel 中の Read-Only インターロック
 - **`sl-scope-pane` (SoundLab Scope & Spectrum)**: 新着パケット・リサイズ駆動の省負荷描画、ゼロクロストリガ波形、`1024-pt` Hann FFT（`46.9 Hz/bin`、dBFS / Hz 目盛、`0–12k` / `0–24k` 切替）、`Hold Ref` による適用前後スペクトル＆波形比較、`IN→OUT` 数値サマリ、**`C-Shim ALSA` ＋ `Browser AudioWorklet` の二重バッファ＆アンダーラン表示**
 - **`sl-ai-pane` (SoundLab AI Analyzer)**: `/tmp/fbb_scenario_telemetry.json` の監視（内蔵波形時の未計測 `in_*` は `null` 扱い）、3×4 メトリクスグリッド（`ALSA` / `BR` / `SRC` / `TR` 含む）、変更前後および `underrun`/`trim`/`drop` 発生時の自動トレース（最大 60 件）、`Copy MD` / `Copy JSON` / Markdown エクスポート、自由入力プロンプト（日本語 IME 対応）でのローカル Ollama 解析
+- **`sl-sweep-pane` (SoundLab Sweep & Bode)**: 実 Verilator RTL を自動駆動する特性評価ペイン（**Bode 線図 `50 Hz〜12 kHz`** 対 1 次 IIR 理想曲線 / **Filter Sweep** 一括定量チェック / **SQNR・THD・DC** 計測、`Copy MD` レポート出力、計測後のレジスタ自動復元、Time-Travel ロック）
 
 ### 3. RTL 異常と再生経路異常の切り分け
 音に違和感や途切れがある場合は、以下の 3 層に分けて確認します。

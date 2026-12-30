@@ -30,6 +30,11 @@
       "id": "sl-ai-pane",
       "title": "SoundLab AI Analyzer",
       "entry": "panes/sl-ai-pane/index.js"
+    },
+    {
+      "id": "sl-sweep-pane",
+      "title": "SoundLab Sweep & Bode",
+      "entry": "panes/sl-sweep-pane/index.js"
     }
   ]
 }
