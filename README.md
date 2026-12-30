@@ -1,7 +1,18 @@
-# SoundLab-FBB
+# SoundLab-FBB: 48 kHz ステレオ固定小数点 Audio DSP & シンセサイザー・スタジオ プラグイン
+(48 kHz Stereo Fixed-Point Audio DSP & Synth Studio Plugin for FPGA-BoardlessBench)
 
-**FPGA-BoardlessBench (F-BB)** 上で動作する、**48 kHz ステレオ固定小数点 Audio DSP & シンセサイザー・スタジオ** プラグインです。  
-内蔵波形オシレータおよびローカルの **MP4 / WebM / MOV / MP3 / M4A / WAV** ファイルを、`u-dma-buf` + `AXI DMA` 経由で Verilator RTL（Verilog）の直列エフェクト回路へ通し、最小 Linux `ALSA`（`/dev/snd/pcmC0D0p`）→ ブラウザ `AudioWorklet` でリアルタイム再生・可視化します。
+🌐 [English (Google Translate)](https://translate.google.com/translate?sl=ja&tl=en&u=https://github.com/sirosiro/SoundLab-FBB)
+
+![SoundLab-FBB Dashboard Demo](assets/dashboard.gif)
+*▲ 01_audio_dsp_studio: 内蔵オシレータ／外部 MP4・MP3・WAV 入力・Drive / Saturation・1 次 IIR LPF・Bitcrusher・Delay（`16,384` フレーム）・Master Gain・非破壊バイパスの Verilator RTL 実行（`u-dma-buf` + `ALSA` → ブラウザ `AudioWorklet`）*
+
+---
+
+内蔵波形オシレータおよびローカルの **MP4 / WebM / MOV / MP3 / M4A / WAV** ファイルを処理する **48 kHz ステレオ固定小数点 Audio DSP & シンセサイザー・スタジオ** を、**FPGA-BoardlessBench (F-BB)** の独立プラグインとして実装したリポジトリです。
+
+F-BB 本体を改変することなく、`fbb plugin link` と DPPA 動的ペイン機構でそのまま接続でき、`u-dma-buf` + `AXI DMA` 経由で Verilator RTL（Verilog）の直列エフェクト回路を通した音声を最小 Linux `ALSA`（`/dev/snd/pcmC0D0p`）→ ブラウザ `AudioWorklet` でリアルタイム再生・可視化します。
+
+---
 
 ## 主な特徴
 - **固定小数点 RTL DSP パイプライン (`vfpga_top.v`)**

@@ -61,7 +61,7 @@
                             "size": 665
                         }
                     ],
-                    "size": 1060
+                    "size": 1017.7187487399206
                 },
                 {
                     "type": "branch",
@@ -75,7 +75,7 @@
                                 "activeView": "sl-media-pane",
                                 "id": "6"
                             },
-                            "size": 918
+                            "size": 843
                         },
                         {
                             "type": "branch",
@@ -89,7 +89,7 @@
                                         "activeView": "hdmiOutput",
                                         "id": "4"
                                     },
-                                    "size": 416
+                                    "size": 437
                                 },
                                 {
                                     "type": "leaf",
@@ -100,13 +100,13 @@
                                         "activeView": "chaosEngine",
                                         "id": "7"
                                     },
-                                    "size": 417
+                                    "size": 438.28125126007944
                                 }
                             ],
-                            "size": 411
+                            "size": 486
                         }
                     ],
-                    "size": 833
+                    "size": 875.2812512600794
                 }
             ],
             "size": 1329
@@ -116,6 +116,14 @@
         "orientation": "HORIZONTAL"
     },
     "panels": {
+        "sl-ai-pane": {
+            "id": "sl-ai-pane",
+            "contentComponent": "sl-ai-pane",
+            "params": {
+                "_componentName": "sl-ai-pane"
+            },
+            "title": "SoundLab AI Analyzer"
+        },
         "registerMonitor": {
             "id": "registerMonitor",
             "contentComponent": "registerMonitor",
@@ -198,14 +206,6 @@
                 "_componentName": "chaosEngine"
             },
             "title": "Chaos & Fault Injection"
-        },
-        "sl-ai-pane": {
-            "id": "sl-ai-pane",
-            "contentComponent": "sl-ai-pane",
-            "params": {
-                "_componentName": "sl-ai-pane"
-            },
-            "title": "SoundLab AI Analyzer"
         }
     },
     "activeGroup": "2",
@@ -216,7 +216,9 @@
             "timebaseSpan": "all"
         },
         "monitor": {
-            "expandedDevices": {},
+            "expandedDevices": {
+                "gpio0": false
+            },
             "expandedGroups": {}
         },
         "hiddenTraceKeys": {},
@@ -237,6 +239,20 @@
                 "cdma": true,
                 "axi_stall": true,
                 "plant_bitflip": true
+            }
+        },
+        "addPaneMenu": {
+            "expandedGroups": {
+                "section:builtin": true,
+                "builtin:observability": true,
+                "builtin:peripherals": true,
+                "builtin:serial": true,
+                "builtin:extensions": false,
+                "section:plugins": true,
+                "plugin:soundlab-fbb": true,
+                "plugin:fbb-plugin-rct-z80": false,
+                "plugin:fbb-plugin-space-guidance": false,
+                "plugin:gridaligner-fbb": false
             }
         },
         "hdmi": {
