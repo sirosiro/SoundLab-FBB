@@ -63,6 +63,7 @@ flowchart TB
 
 - **Single Source of Truth**: UI スライダーの状態は `dsp_ctrl0`（UIO）の共有メモリレジスタを唯一の正とし、リロードや Time-Travel 再生時にも `effectiveRegisters` と同期します。
 - **完全実機透過 FW**: `main.c` 内に `#ifdef` 分岐・`/dev/mem`・ハードコード物理アドレスを含まず、そのまま実機 Zynq 移行を想定した API 境界（UIO / `u-dma-buf` / `__sync_synchronize()` / `<sound/asound.h>`）で構成しています。
+- **起動時バッファ自動クリア**: 前回実行時の音声残りを防ぐため、起動時に `main.c` が `audio_src`（`u-dma-buf` 64 KiB）をゼロ初期化＋`sync_for_device` し、F-BB 側（C-Shim の FIFO ドレイン・`server.js` の `appl_ptr` 巻き戻し検知・ブラウザ `AudioWorklet` の自動リセット）と連動してクリーンな状態から再生を開始します。
 
 ## FW から制御するレジスタマップ（`dsp_ctrl0 @ 0x40007000`）
 
