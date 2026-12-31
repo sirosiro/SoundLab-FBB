@@ -10,7 +10,7 @@
 
 Verilog RTL で記述された **48 kHz ステレオ固定小数点 Audio DSP フィルタ回路** を、**実機透過なファームウェア（FW）** から制御し、**定量評価（ビット一致検査・入出力テレメトリ）と聴感評価（リアルタイム音声再生）の両面で検証する** ための **FPGA-BoardlessBench (F-BB)** 独立プラグインです。
 
-SL-FBB 固有のコードを F-BB 本体へ混入させることなく、`fbb plugin link`・汎用境界（`u-dma-buf` / 最小 `ALSA`）・DPPA 動的ペイン機構の上でそのまま動作します。内蔵波形およびローカルの **MP4 / WebM / MOV / MP3 / M4A / WAV** は、いずれも RTL フィルタを評価するためのテスト入力ソースとして扱います。
+SL-FBB 固有のコードを F-BB 本体へ混入させることなく、`fbb plugin install`（ローカル開発時は `fbb plugin link`）・汎用境界（`u-dma-buf` / 最小 `ALSA`）・DPPA 動的ペイン機構の上でそのまま動作します。内蔵波形およびローカルの **MP4 / WebM / MOV / MP3 / M4A / WAV** は、いずれも RTL フィルタを評価するためのテスト入力ソースとして扱います。
 
 ---
 
@@ -134,8 +134,22 @@ flowchart LR
 | **Color** | **Dub Echo** | `1.25x` / Soft | `96` | `14 bit` / `1x` | `300.0 ms` / `68%` / `57%` | `72%` | 深めの LPF ＋高フィードバック反響 |
 | **Color** | **Acid Fuzz** | `5.47x` / Hard | `165` | `8 bit` / `2x` | `100.0 ms` / `38%` / `25%` | `57%` | 高ゲイン・ハードクリップによる強歪み |
 
-> [!TIP]
-> **LPF の効き方を確認するコツ**: `Media & Test Signals` で **`Noise`（ホワイトノイズ）** または **`Sweep`（40 Hz → 16 kHz）** を流し、`Clean` で `Hold Ref` を押した後に `LPF Only` へ切り替えると、1024-pt FFT 上で高域の減衰カーブを基準線（破線）と直接重ねて比較できます。内蔵波形を使う場合も、`Sine` ではなく倍音の多い **`Saw`** を使うと変化が明確です。
+### 各段フィルタの単体確認手順
+
+各フィルタの効果を 1 段ずつ切り分けて確認する場合は、`SoundLab DSP Rack` の **`Verify`（単体検証）プリセット 6 種**を順に使用します（`Color` 4 種は複数段を組み合わせた音色例です）。
+
+1. **聴感・波形 / FFT での確認（`SoundLab Media Deck` + `Scope & Spectrum`）**
+   1. `SoundLab Media Deck` で **`Noise`** または **`Sweep`** を再生する（内蔵波形を使う場合は、倍音の多い **`Saw`** が変化を把握しやすい）。
+   2. `Verify` の **`Clean`** を選び、`Scope & Spectrum` の **`Hold Ref`** を押して基準波形・スペクトラム（琥珀色の破線）を固定する。
+   3. `Verify` の各ボタンを順に切り替え、基準破線との差分と聴感の変化を確認する（各選択中に **`Bypass`** を ON/OFF すると原音と即座に A/B 比較できます）。
+      - **`LPF Only`**: 1 次 IIR LPF のみ（`alpha=64`、1024-pt FFT の高域減衰を確認）
+      - **`Hard Clip` / `Soft Clip`**: Drive のみ（`4.00x`、頭打ちと倍音の違いを比較）
+      - **`Bitcrush`**: Bitcrusher のみ（`6 bit` / `5x` ホールド、階段波形と折り返しノイズを確認）
+      - **`Delay Only`**: Delay のみ（`170.7 ms` / FB `50%` / Mix `50%`、`Impulse` や `Demo Arp` で反響と **`Reset DSP`** による消去を確認）
+2. **数値による一括定量確認（`SoundLab Sweep & Bode`）**
+   - **`Filter Sweep` タブ**: ワンクリックで実 Verilator RTL の全段（Bypass / Drive / LPF / Bitcrusher / Delay / Master Gain）を自動駆動し、定量結果を一覧表示します（完了後に元のレジスタ値へ自動復元）。
+   - **`Bode (LPF)` タブ**: LPF の `50 Hz〜12 kHz` 周波数特性を理論曲線（破線）と重ねて確認します。
+   - **`SQNR / THD` タブ**: 量子化ノイズ・高調波歪み・DC オフセットを計測します。
 
 ## 検証・評価ワークフロー
 
@@ -171,15 +185,17 @@ flowchart LR
 
 ## 導入と起動
 ```bash
-# 1. F-BB へプラグインをリンク登録
-/workspaces/FPGA-BoardlessBench/bin/fbb plugin link /workspaces/SoundLab-FBB
+# 1. GitHub からプラグインをインストール（./plugins/SoundLab-FBB へ展開）
+fbb plugin install https://github.com/sirosiro/SoundLab-FBB
 
 # 2. バッチ定量検証（Test 1〜6 ビット完全一致 + ZERO_VIOLATIONS）
-/workspaces/FPGA-BoardlessBench/bin/fbb test /workspaces/SoundLab-FBB/scenario/01_audio_dsp_studio
+fbb test ./plugins/SoundLab-FBB/scenario/01_audio_dsp_studio
 
 # 3. 対話型ラボ起動（http://localhost:8080 で HDMI Output の Audio: ON を有効化）
-/workspaces/FPGA-BoardlessBench/bin/fbb lab /workspaces/SoundLab-FBB/scenario/01_audio_dsp_studio
+fbb lab ./plugins/SoundLab-FBB/scenario/01_audio_dsp_studio
 ```
+
+> ローカル開発時は `fbb plugin link <ローカルパス>` で登録し、シナリオパスには `fbb-plugin.json` の `name` に対応する `./plugins/soundlab-fbb/scenario/01_audio_dsp_studio` を指定してください。
 
 > [!NOTE]
 > 外部 MP4 読み込み時は、動画本体の音声をミュートした上で抽出 PCM を RTL DSP → `ALSA` → `AudioWorklet` 経由で再生します。映像プレビューは `SoundLab Media Deck` 内に **`SRC_RD_POS`（SHM 実測値）から後段バッファ遅延（`ALSA` + `AudioWorklet`）のみを差し引いた実再生位置基準**（二重計上なし、`playbackRate` 微調整＋`A/V Δ` 表示＋`Video Offset ±1000 ms`（`-/+` `1 ms` 微調整・`Save Layout` 永続化対応））で同期表示され、`HDMI Output` には RTL 処理後の波形プレビューが表示されます（F-BB コア隔離原則を維持するため）。

@@ -15,7 +15,7 @@
                                 "activeView": "sl-ai-pane",
                                 "id": "1"
                             },
-                            "size": 508
+                            "size": 558
                         },
                         {
                             "type": "leaf",
@@ -28,10 +28,10 @@
                                 "activeView": "sl-sweep-pane",
                                 "id": "2"
                             },
-                            "size": 701
+                            "size": 771
                         }
                     ],
-                    "size": 455
+                    "size": 507
                 },
                 {
                     "type": "branch",
@@ -45,7 +45,7 @@
                                 "activeView": "sl-scope-pane",
                                 "id": "3"
                             },
-                            "size": 573
+                            "size": 630
                         },
                         {
                             "type": "leaf",
@@ -58,10 +58,10 @@
                                 "activeView": "sl-rack-pane",
                                 "id": "5"
                             },
-                            "size": 636
+                            "size": 699
                         }
                     ],
-                    "size": 913
+                    "size": 1018
                 },
                 {
                     "type": "branch",
@@ -75,7 +75,7 @@
                                 "activeView": "sl-media-pane",
                                 "id": "6"
                             },
-                            "size": 767
+                            "size": 843
                         },
                         {
                             "type": "branch",
@@ -89,7 +89,7 @@
                                         "activeView": "hdmiOutput",
                                         "id": "4"
                                     },
-                                    "size": 392
+                                    "size": 438
                                 },
                                 {
                                     "type": "leaf",
@@ -100,19 +100,19 @@
                                         "activeView": "chaosEngine",
                                         "id": "7"
                                     },
-                                    "size": 392
+                                    "size": 437
                                 }
                             ],
-                            "size": 442
+                            "size": 486
                         }
                     ],
-                    "size": 784
+                    "size": 875
                 }
             ],
-            "size": 1209
+            "size": 1329
         },
-        "width": 2152,
-        "height": 1209,
+        "width": 2400,
+        "height": 1329,
         "orientation": "HORIZONTAL"
     },
     "panels": {
@@ -208,7 +208,7 @@
             "title": "Chaos & Fault Injection"
         }
     },
-    "activeGroup": "4",
+    "activeGroup": "5",
     "_fbb_pane_state": {
         "tracer": {
             "selectedGroup": "ALL",
