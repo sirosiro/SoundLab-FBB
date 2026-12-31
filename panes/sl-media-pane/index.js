@@ -672,7 +672,7 @@ export default function SoundLabMediaPane() {
         )
       ),
       mediaType === 'video' && React.createElement('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', fontSize: '9px', fontFamily: 'monospace', color: '#94a3b8' } },
-        React.createElement('span', { style: { whiteSpace: 'nowrap' }, title: 'Fine-tune video vs audio timing (+ms advances video, -ms delays video)' }, `A/V Offset: ${avOffsetMs >= 0 ? '+' : ''}${avOffsetMs}ms`),
+        React.createElement('span', { style: { whiteSpace: 'nowrap' }, title: 'Fine-tune video timing relative to audio (+ms advances video, -ms delays video)' }, `Video Offset: ${avOffsetMs >= 0 ? '+' : ''}${avOffsetMs}ms`),
         React.createElement('input', {
           type: 'range',
           min: -500,

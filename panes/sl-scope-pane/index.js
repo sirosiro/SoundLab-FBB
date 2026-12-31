@@ -74,6 +74,7 @@ export default function SoundLabScopePane() {
   const tlm = (wsTelemetry && wsTelemetry.schema === 'soundlab-dsp-telemetry/v1') ? wsTelemetry : null;
 
   const lastPcmRef = dashboard?.lastAudioPcmRef;
+  const lastRenderedRef = dashboard?.lastRenderedAudioRef;
   const audioStats = dashboard?.audioStats || null;
   const brAudio = dashboard?.audioPlayerStats || null;
   const audioPcmCount = dashboard?.audioPcmCount || 0;
@@ -81,8 +82,13 @@ export default function SoundLabScopePane() {
   const hasAlsa = Boolean(dashboard?.hasAlsa);
 
   const [maxFreqKhz, setMaxFreqKhz] = useState(12); // 12 kHz or 24 kHz
+  const [syncMode, setSyncMode] = useState('audio'); // 'audio' (DAC tap) | 'live' (raw audio:pcm)
+  const [autoDelay, setAutoDelay] = useState(true); // auto-compensate AudioContext outputLatency/getOutputTimestamp
+  const [manualDelayMs, setManualDelayMs] = useState(0); // extra manual visual delay [0..1000 ms]
   const [hasRef, setHasRef] = useState(false);
   const [resizeTick, setResizeTick] = useState(0);
+
+  const useRendered = syncMode === 'audio' && hdmiAudioEnabled && Boolean(lastRenderedRef);
 
   const waveWrapRef = useRef(null);
   const fftWrapRef = useRef(null);
@@ -91,6 +97,14 @@ export default function SoundLabScopePane() {
   const ringLRef = useRef(new Float32Array(FFT_N));
   const ringRRef = useRef(new Float32Array(FFT_N));
   const ringValidRef = useRef(0);
+  const tapQueueRef = useRef([]); // bounded FIFO (~2.1s @ ~30Hz) for speaker output-latency compensation
+  const lastEnqueuedSeqRef = useRef(0);
+  const lastDrawnTapSeqRef = useRef(0);
+  const activeTapRef = useRef(null);
+  const autoDelayRef = useRef(true);
+  const manualDelayMsRef = useRef(0);
+  autoDelayRef.current = autoDelay;
+  manualDelayMsRef.current = manualDelayMs;
   const lastDbRef = useRef(null);
   const refDbRef = useRef(null);
   const refWaveRef = useRef(null);
@@ -127,7 +141,7 @@ export default function SoundLabScopePane() {
   }, []);
 
   const drawAll = useCallback(() => {
-    const pkt = lastPcmRef && lastPcmRef.current;
+    const pkt = useRendered ? (activeTapRef.current || (lastRenderedRef && lastRenderedRef.current)) : (lastPcmRef && lastPcmRef.current);
     const dpr = window.devicePixelRatio || 1;
 
     // 1. Time-domain oscilloscope
@@ -222,7 +236,7 @@ export default function SoundLabScopePane() {
       const padL = 32 * dpr;
       const padB = 14 * dpr;
       const padT = 5 * dpr;
-      const padR = 6 * dpr;
+      const padR = 14 * dpr;
       const pw = Math.max(10, tw - padL - padR);
       const ph = Math.max(10, th - padT - padB);
       const showBins = Math.min(FFT_N >> 1, Math.round((maxFreqKhz * 1000) / (SAMPLE_RATE / FFT_N)));
@@ -252,9 +266,12 @@ export default function SoundLabScopePane() {
         ctx.fillText(khz === 0 ? '0' : `${khz}k`, x, padT + ph + 2 * dpr);
       }
 
-      // Live FFT curve & bars
-      if (ringValidRef.current >= 128) {
-        const db = computeFftDb(ringLRef.current);
+      // Live FFT curve & bars (DAC tap provides exact 1024-sample window; Live uses rolling ring)
+      const fftSrc = useRendered
+        ? (pkt && pkt.left && pkt.left.length >= 128 ? pkt.left : null)
+        : (ringValidRef.current >= 128 ? ringLRef.current : null);
+      if (fftSrc) {
+        const db = computeFftDb(fftSrc);
         lastDbRef.current = db;
         const grad = ctx.createLinearGradient(0, padT + ph, 0, padT);
         grad.addColorStop(0, '#0ea5e966');
@@ -300,17 +317,86 @@ export default function SoundLabScopePane() {
         ctx.restore();
       }
     }
-  }, [lastPcmRef, maxFreqKhz]);
+  }, [lastPcmRef, lastRenderedRef, useRendered, maxFreqKhz]);
+
+  useEffect(() => {
+    if (!useRendered) drawAll();
+  }, [audioPcmCount, useRendered, drawAll]);
 
   useEffect(() => {
     drawAll();
-  }, [audioPcmCount, maxFreqKhz, hasRef, resizeTick, hdmiAudioEnabled, drawAll]);
+  }, [maxFreqKhz, hasRef, resizeTick, hdmiAudioEnabled, useRendered, autoDelay, manualDelayMs, drawAll]);
+
+  // Poll ref-only AudioWorklet DAC tap (~30 Hz) with bounded delay queue matching speaker output time
+  useEffect(() => {
+    if (!useRendered) {
+      tapQueueRef.current = [];
+      lastEnqueuedSeqRef.current = 0;
+      lastDrawnTapSeqRef.current = 0;
+      activeTapRef.current = null;
+      return undefined;
+    }
+    const MAX_TAP_QUEUE = 64; // ~2.1 s at ~30 Hz tap cadence (covers 0–1000 ms manual delay + output latency)
+    const timer = setInterval(() => {
+      const q = tapQueueRef.current;
+      const incoming = lastRenderedRef && lastRenderedRef.current;
+      if (!incoming) {
+        if (q.length > 0 || activeTapRef.current) {
+          tapQueueRef.current = [];
+          lastEnqueuedSeqRef.current = 0;
+          lastDrawnTapSeqRef.current = 0;
+          activeTapRef.current = null;
+          drawAll();
+        }
+        return;
+      }
+      if (incoming.seq !== lastEnqueuedSeqRef.current) {
+        const last = q.length > 0 ? q[q.length - 1] : null;
+        if (last && (incoming.seq < last.seq || (incoming.renderTime > 0 && last.renderTime > 0 && incoming.renderTime < last.renderTime))) {
+          q.length = 0;
+        }
+        q.push(incoming);
+        lastEnqueuedSeqRef.current = incoming.seq;
+        if (q.length > MAX_TAP_QUEUE) {
+          q.splice(0, q.length - MAX_TAP_QUEUE);
+        }
+      }
+      if (q.length === 0) return;
+
+      const newest = q[q.length - 1];
+      const elapsedSec = Math.max(0, Math.min(2.0, (Date.now() - (newest.ts || Date.now())) / 1000));
+      const reportedMs = (typeof newest.timestampDeltaMs === 'number' && newest.timestampDeltaMs > 0)
+        ? newest.timestampDeltaMs
+        : ((newest.baseLatencyMs || 0) + (newest.outputLatencyMs || 0));
+      const estNowCtx = (newest.renderTime || 0) + elapsedSec;
+      const hasOts = typeof newest.outputContextTime === 'number' && newest.outputContextTime > 0;
+      const autoSec = autoDelayRef.current ? (reportedMs / 1000) : 0;
+      const manualSec = manualDelayMsRef.current / 1000;
+      const targetTime = (autoDelayRef.current && hasOts)
+        ? (newest.outputContextTime + elapsedSec - manualSec)
+        : (estNowCtx - autoSec - manualSec);
+
+      let chosen = q[0];
+      for (let i = q.length - 1; i >= 0; i--) {
+        if ((q[i].renderTime || 0) <= targetTime) {
+          chosen = q[i];
+          break;
+        }
+      }
+      if (chosen && chosen.seq !== lastDrawnTapSeqRef.current) {
+        lastDrawnTapSeqRef.current = chosen.seq;
+        activeTapRef.current = chosen;
+        drawAll();
+      }
+    }, 30);
+    return () => clearInterval(timer);
+  }, [useRendered, lastRenderedRef, drawAll]);
 
   const handleHoldRef = () => {
     if (lastDbRef.current) {
       refDbRef.current = lastDbRef.current.slice();
     }
-    const pkt = lastPcmRef && lastPcmRef.current;
+    const pkt = useRendered ? (activeTapRef.current || (lastRenderedRef && lastRenderedRef.current)) : (lastPcmRef && lastPcmRef.current);
     if (pkt && pkt.left && pkt.left.length > 32) {
       const L = pkt.left;
       let start = 0;
@@ -340,6 +426,14 @@ export default function SoundLabScopePane() {
   const brDrop = Number(brAudio?.drops ?? 0);
   const brHasIssue = brUr > 0 || brTrim > 0 || brDrop > 0;
   const brPct = Math.max(0, Math.min(100, (brAvail / 16384) * 100));
+
+  const baseLatMs = typeof brAudio?.baseLatencyMs === 'number' ? brAudio.baseLatencyMs : null;
+  const outLatMs = typeof brAudio?.outputLatencyMs === 'number' ? brAudio.outputLatencyMs : null;
+  const deltaLatMs = typeof brAudio?.timestampDeltaMs === 'number' ? brAudio.timestampDeltaMs : null;
+  const autoReportedMs = (deltaLatMs !== null && deltaLatMs > 0)
+    ? deltaLatMs
+    : ((baseLatMs || 0) + (outLatMs || 0));
+  const effDelayMs = (autoDelay ? autoReportedMs : 0) + manualDelayMs;
 
   const pill = (ok, label, warnCol = '#ef4444') =>
     React.createElement('span', {
@@ -377,6 +471,11 @@ export default function SoundLabScopePane() {
       React.createElement('div', { style: { display: 'flex', gap: '4px', alignItems: 'center', flexWrap: 'wrap' } },
         React.createElement('button', { style: btn(hasRef, '#f59e0b'), onClick: handleHoldRef, title: 'Capture current spectrum & waveform as amber dashed reference' }, hasRef ? 'Update Ref' : 'Hold Ref'),
         hasRef && React.createElement('button', { style: btn(false, '#64748b'), onClick: handleClearRef }, 'Clr Ref'),
+        React.createElement('button', {
+          style: btn(useRendered, useRendered ? '#10b981' : '#38bdf8'),
+          onClick: () => setSyncMode((m) => (m === 'audio' ? 'live' : 'audio')),
+          title: 'Audio: exact AudioWorklet DAC output (when Audio: ON) / Live: raw incoming audio:pcm',
+        }, useRendered ? 'Sync:Audio' : 'Sync:Live'),
         React.createElement('button', { style: btn(maxFreqKhz === 12), onClick: () => setMaxFreqKhz((k) => (k === 12 ? 24 : 12)) }, `0–${maxFreqKhz}k`),
         pill(hdmiAudioEnabled, hdmiAudioEnabled ? 'AUDIO:ON' : 'AUDIO:OFF', '#475569'),
         pill(alsaXruns === 0, `XRUN:${alsaXruns}`),
@@ -435,6 +534,44 @@ export default function SoundLabScopePane() {
         React.createElement('div', { style: { height: '6px', background: '#1e293b', borderRadius: '3px', overflow: 'hidden', border: '1px solid #334155' } },
           React.createElement('div', { style: { width: `${brPct}%`, height: '100%', background: brHasIssue ? '#f59e0b' : '#10b981', transition: 'width 120ms linear' } })
         )
+      )
+    ),
+
+    // Measured AudioContext post-Worklet output latency & visual delay compensation
+    React.createElement('div', {
+      style: {
+        display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '6px',
+        fontSize: '9px', fontFamily: 'monospace', color: '#94a3b8',
+        background: '#1e293b', border: '1px solid #334155', borderRadius: '4px', padding: '2px 6px', flexShrink: 0,
+      }
+    },
+      React.createElement('span', { style: { color: hdmiAudioEnabled ? '#cbd5e1' : '#64748b' } },
+        hdmiAudioEnabled
+          ? `DAC OUT: base ${fmt(baseLatMs, 1)}ms | out ${fmt(outLatMs, 1)}ms | dT ${fmt(deltaLatMs, 1)}ms | eff ${fmt(effDelayMs, 0)}ms`
+          : 'DAC OUT: - (enable AUDIO:ON to measure)'
+      ),
+      React.createElement('div', { style: { display: 'flex', alignItems: 'center', gap: '5px', opacity: useRendered ? 1 : 0.45 } },
+        React.createElement('button', {
+          style: btn(autoDelay, '#10b981'),
+          disabled: !useRendered,
+          onClick: () => setAutoDelay((v) => !v),
+          title: 'Auto-delay scope using AudioContext.getOutputTimestamp() / baseLatency + outputLatency',
+        }, autoDelay ? 'Auto:ON' : 'Auto:OFF'),
+        React.createElement('span', null, 'Delay:'),
+        React.createElement('input', {
+          type: 'range', min: 0, max: 1000, step: 10, value: manualDelayMs,
+          disabled: !useRendered,
+          onChange: (e) => setManualDelayMs(Number(e.target.value) || 0),
+          style: { width: '96px', height: '10px', accentColor: '#10b981', cursor: useRendered ? 'pointer' : 'default' },
+          title: 'Additional manual visual delay (0–1000 ms) for unreported OS/speaker latency',
+        }),
+        React.createElement('span', { style: { minWidth: '42px', textAlign: 'right', color: '#e2e8f0' } }, `+${manualDelayMs}ms`),
+        manualDelayMs !== 0 && React.createElement('button', {
+          style: btn(false, '#64748b'),
+          disabled: !useRendered,
+          onClick: () => setManualDelayMs(0),
+          title: 'Reset manual visual delay to 0 ms',
+        }, '0')
       )
     )
   );
