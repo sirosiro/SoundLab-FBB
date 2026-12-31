@@ -223,7 +223,14 @@
             "expandedGroups": {}
         },
         "hiddenTraceKeys": {},
-        "panes": {},
+        "panes": {
+            "sl-scope-pane": {
+                "manualDelayMs": 600
+            },
+            "sl-media-pane": {
+                "avOffsetMs": -560
+            }
+        },
         "chaos": {
             "enabled": false,
             "mode": "off",

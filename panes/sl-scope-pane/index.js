@@ -66,6 +66,13 @@ function fmt(v, d = 1) {
   return typeof v === 'number' && Number.isFinite(v) ? v.toFixed(d) : '-';
 }
 
+function sanitizeScopeState(raw) {
+  const n = Number(raw?.manualDelayMs);
+  if (!Number.isFinite(n)) return { manualDelayMs: 0 };
+  const clamped = Math.max(0, Math.min(1000, Math.round(n / 10) * 10));
+  return { manualDelayMs: clamped };
+}
+
 export default function SoundLabScopePane() {
   const React = window.React || window.FBB?.React;
   const { useState, useEffect, useRef, useCallback } = window.FBB?.hooks || React;
@@ -81,12 +88,45 @@ export default function SoundLabScopePane() {
   const hdmiAudioEnabled = Boolean(dashboard?.hdmiAudioEnabled);
   const hasAlsa = Boolean(dashboard?.hasAlsa);
 
+  const initialScopeState = sanitizeScopeState(dashboard?.pluginPaneStates?.['sl-scope-pane']);
   const [maxFreqKhz, setMaxFreqKhz] = useState(12); // 12 kHz or 24 kHz
   const [syncMode, setSyncMode] = useState('audio'); // 'audio' (DAC tap) | 'live' (raw audio:pcm)
   const [autoDelay, setAutoDelay] = useState(true); // auto-compensate AudioContext outputLatency/getOutputTimestamp
-  const [manualDelayMs, setManualDelayMs] = useState(0); // extra manual visual delay [0..1000 ms]
+  const [manualDelayMs, setManualDelayMs] = useState(initialScopeState.manualDelayMs); // extra manual visual delay [0..1000 ms]
   const [hasRef, setHasRef] = useState(false);
   const [resizeTick, setResizeTick] = useState(0);
+
+  const lastPaneStateRevRef = useRef(dashboard?.paneStateRevision ?? 0);
+  const suppressDelayPublishRef = useRef(false);
+  const isDelayFirstMountRef = useRef(true);
+
+  // Restore manualDelayMs when a saved layout loads or Reset Layout runs
+  useEffect(() => {
+    const rev = dashboard?.paneStateRevision ?? 0;
+    if (rev === lastPaneStateRevRef.current) return;
+    lastPaneStateRevRef.current = rev;
+    const restored = sanitizeScopeState(dashboard?.pluginPaneStates?.['sl-scope-pane']);
+    suppressDelayPublishRef.current = true;
+    setManualDelayMs(restored.manualDelayMs);
+  }, [dashboard?.paneStateRevision, dashboard?.pluginPaneStates]);
+
+  // Publish manualDelayMs to F-BB generic DPPA layout state (debounced, persisted by Save Layout)
+  useEffect(() => {
+    if (isDelayFirstMountRef.current) {
+      isDelayFirstMountRef.current = false;
+      return undefined;
+    }
+    if (suppressDelayPublishRef.current) {
+      suppressDelayPublishRef.current = false;
+      return undefined;
+    }
+    const updater = dashboard?.updatePluginPaneState;
+    if (typeof updater !== 'function') return undefined;
+    const timer = setTimeout(() => {
+      updater('sl-scope-pane', { manualDelayMs });
+    }, 80);
+    return () => clearTimeout(timer);
+  }, [manualDelayMs, dashboard?.updatePluginPaneState]);
 
   const useRendered = syncMode === 'audio' && hdmiAudioEnabled && Boolean(lastRenderedRef);
 

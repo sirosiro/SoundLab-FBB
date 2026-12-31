@@ -31,6 +31,13 @@ function readU32(regMap, name, fallback = 0) {
   return raw >>> 0;
 }
 
+function sanitizeMediaState(raw) {
+  const n = Number(raw?.avOffsetMs);
+  if (!Number.isFinite(n)) return { avOffsetMs: 0 };
+  const clamped = Math.max(-1000, Math.min(1000, Math.round(n / 10) * 10));
+  return { avOffsetMs: clamped };
+}
+
 function uint8ToBase64(bytes) {
   let binary = '';
   const step = 0x4000;
@@ -166,13 +173,14 @@ export default function SoundLabMediaPane() {
     Object.assign(dsp, rawRegs.dsp_ctrl0);
   }
 
+  const initialMediaState = sanitizeMediaState(dashboard?.pluginPaneStates?.['sl-media-pane']);
   const [mediaName, setMediaName] = useState('No media / signal loaded');
   const [mediaType, setMediaType] = useState('none'); // 'none' | 'video' | 'audio' | 'signal'
   const [mediaUrl, setMediaUrl] = useState(null);
   const [durationSec, setDurationSec] = useState(0);
   const [cursorSec, setCursorSec] = useState(0);
   const [ringBuffered, setRingBuffered] = useState(0);
-  const [avOffsetMs, setAvOffsetMs] = useState(0);
+  const [avOffsetMs, setAvOffsetMs] = useState(initialMediaState.avOffsetMs);
   const [avSyncInfo, setAvSyncInfo] = useState({ driftMs: 0, latencyMs: 0, priming: false });
   const [playing, setPlaying] = useState(false);
   const [loop, setLoop] = useState(true);
@@ -219,6 +227,38 @@ export default function SoundLabMediaPane() {
   useEffect(() => { brAudioRef.current = brAudio; }, [brAudio]);
   useEffect(() => { audioEnabledRef.current = hdmiAudioEnabled; }, [hdmiAudioEnabled]);
   useEffect(() => { avOffsetMsRef.current = avOffsetMs; }, [avOffsetMs]);
+
+  const lastPaneStateRevRef = useRef(dashboard?.paneStateRevision ?? 0);
+  const suppressOffsetPublishRef = useRef(false);
+  const isOffsetFirstMountRef = useRef(true);
+
+  // Restore avOffsetMs when a saved layout loads or Reset Layout runs
+  useEffect(() => {
+    const rev = dashboard?.paneStateRevision ?? 0;
+    if (rev === lastPaneStateRevRef.current) return;
+    lastPaneStateRevRef.current = rev;
+    const restored = sanitizeMediaState(dashboard?.pluginPaneStates?.['sl-media-pane']);
+    suppressOffsetPublishRef.current = true;
+    setAvOffsetMs(restored.avOffsetMs);
+  }, [dashboard?.paneStateRevision, dashboard?.pluginPaneStates]);
+
+  // Publish avOffsetMs to F-BB generic DPPA layout state (debounced, persisted by Save Layout)
+  useEffect(() => {
+    if (isOffsetFirstMountRef.current) {
+      isOffsetFirstMountRef.current = false;
+      return undefined;
+    }
+    if (suppressOffsetPublishRef.current) {
+      suppressOffsetPublishRef.current = false;
+      return undefined;
+    }
+    const updater = dashboard?.updatePluginPaneState;
+    if (typeof updater !== 'function') return undefined;
+    const timer = setTimeout(() => {
+      updater('sl-media-pane', { avOffsetMs });
+    }, 80);
+    return () => clearTimeout(timer);
+  }, [avOffsetMs, dashboard?.updatePluginPaneState]);
 
   useEffect(() => {
     return () => {
@@ -671,18 +711,35 @@ export default function SoundLabMediaPane() {
           `${fmtTime(cursorSec)} / ${fmtTime(durationSec)}`
         )
       ),
-      mediaType === 'video' && React.createElement('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', fontSize: '9px', fontFamily: 'monospace', color: '#94a3b8' } },
-        React.createElement('span', { style: { whiteSpace: 'nowrap' }, title: 'Fine-tune video timing relative to audio (+ms advances video, -ms delays video)' }, `Video Offset: ${avOffsetMs >= 0 ? '+' : ''}${avOffsetMs}ms`),
+      mediaType === 'video' && React.createElement('div', { style: { display: 'flex', alignItems: 'center', gap: '4px', fontSize: '9px', fontFamily: 'monospace', color: '#94a3b8' } },
+        React.createElement('span', { style: { whiteSpace: 'nowrap', minWidth: '112px' }, title: 'Fine-tune video timing relative to audio (+ms advances video, -ms delays video)' }, `Video Offset: ${avOffsetMs >= 0 ? '+' : ''}${avOffsetMs}ms`),
+        React.createElement('button', {
+          type: 'button',
+          'aria-label': 'Decrease video offset by 10ms',
+          title: 'Decrease video offset by 10 ms',
+          disabled: avOffsetMs <= -1000,
+          style: { ...btnStyle(false, '#64748b', avOffsetMs <= -1000), padding: '1px 6px', fontSize: '10px', lineHeight: '1.1' },
+          onClick: () => setAvOffsetMs((v) => Math.max(-1000, v - 10)),
+        }, '-'),
         React.createElement('input', {
           type: 'range',
-          min: -500,
-          max: 500,
+          min: -1000,
+          max: 1000,
           step: 10,
           value: avOffsetMs,
-          onChange: (e) => setAvOffsetMs(Number(e.target.value)),
-          style: { flex: 1, accentColor: '#22d3ee', cursor: 'pointer', margin: 0, height: '12px' },
+          onChange: (e) => setAvOffsetMs(Math.max(-1000, Math.min(1000, Number(e.target.value) || 0))),
+          style: { flex: 1, minWidth: '60px', accentColor: '#22d3ee', cursor: 'pointer', margin: 0, height: '12px' },
         }),
         React.createElement('button', {
+          type: 'button',
+          'aria-label': 'Increase video offset by 10ms',
+          title: 'Increase video offset by 10 ms',
+          disabled: avOffsetMs >= 1000,
+          style: { ...btnStyle(false, '#64748b', avOffsetMs >= 1000), padding: '1px 6px', fontSize: '10px', lineHeight: '1.1' },
+          onClick: () => setAvOffsetMs((v) => Math.min(1000, v + 10)),
+        }, '+'),
+        React.createElement('button', {
+          type: 'button',
           style: { ...btnStyle(false, '#64748b'), padding: '1px 5px', fontSize: '9px' },
           onClick: () => setAvOffsetMs(0),
         }, '0ms')

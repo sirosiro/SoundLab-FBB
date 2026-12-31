@@ -74,6 +74,21 @@ function hex(v, width = 2) {
   return `0x${((v | 0) >>> 0).toString(16).toUpperCase().padStart(width, '0')}`;
 }
 
+function matchesPreset(preset, cur) {
+  const r = preset.regs;
+  return (
+    cur.DRIVE === r.DRIVE &&
+    cur.LPF_ALPHA === r.LPF_ALPHA &&
+    cur.BITCRUSH_BITS === r.BITCRUSH_BITS &&
+    cur.BITCRUSH_HOLD === r.BITCRUSH_HOLD &&
+    cur.DELAY_SAMPLES === r.DELAY_SAMPLES &&
+    cur.DELAY_FEEDBACK === r.DELAY_FEEDBACK &&
+    cur.DELAY_MIX === r.DELAY_MIX &&
+    cur.MASTER_GAIN === r.MASTER_GAIN &&
+    cur.SOFT_CLIP === r.SOFT_CLIP
+  );
+}
+
 export default function SoundLabRackPane() {
   const React = window.React || window.FBB?.React;
   const { useState, useEffect } = window.FBB?.hooks || React;
@@ -210,6 +225,17 @@ export default function SoundLabRackPane() {
   const dlyMs = (dlySamples / 48).toFixed(1);
   const stateLabel = playState === 2 ? 'EXT MEDIA' : playState === 1 ? 'SYNTH ON' : 'IDLE';
   const stateColor = playState === 2 ? '#a78bfa' : playState === 1 ? '#10b981' : '#64748b';
+  const curPresetRegs = {
+    DRIVE: drive,
+    LPF_ALPHA: lpf,
+    BITCRUSH_BITS: bcBits,
+    BITCRUSH_HOLD: bcHold,
+    DELAY_SAMPLES: dlySamples,
+    DELAY_FEEDBACK: dlyFb,
+    DELAY_MIX: dlyMix,
+    MASTER_GAIN: masterGain,
+    SOFT_CLIP: softClip,
+  };
 
   return React.createElement('div', {
     style: {
@@ -268,25 +294,33 @@ export default function SoundLabRackPane() {
       }, 'Reset DSP')
     ),
 
-    // Presets split into Verify (single-stage) and Color
+    // Presets split into Verify (single-stage) and Color; highlight reflects exact register match
     React.createElement('div', { style: { display: 'flex', flexDirection: 'column', gap: '3px', marginBottom: '6px' } },
       React.createElement('div', { style: { display: 'flex', gap: '3px', flexWrap: 'wrap', alignItems: 'center' } },
         React.createElement('span', { style: { fontSize: '9px', color: '#64748b', width: '36px' } }, 'Verify'),
-        VERIFY_PRESETS.map((p) => React.createElement('button', {
-          key: p.name,
-          disabled: isTimeTravel,
-          style: { ...btn(false, '#38bdf8', isTimeTravel), padding: '2px 6px', fontSize: '9px', color: isTimeTravel ? '#475569' : '#e2e8f0', background: '#1e293b', borderColor: '#38bdf855' },
-          onClick: () => applyPreset(p)
-        }, p.name))
+        VERIFY_PRESETS.map((p) => {
+          const isActive = matchesPreset(p, curPresetRegs);
+          return React.createElement('button', {
+            key: p.name,
+            disabled: isTimeTravel,
+            'aria-pressed': isActive,
+            style: { ...btn(isActive, '#38bdf8', isTimeTravel), padding: '2px 6px', fontSize: '9px' },
+            onClick: () => applyPreset(p)
+          }, p.name);
+        })
       ),
       React.createElement('div', { style: { display: 'flex', gap: '3px', flexWrap: 'wrap', alignItems: 'center' } },
         React.createElement('span', { style: { fontSize: '9px', color: '#64748b', width: '36px' } }, 'Color'),
-        COLOR_PRESETS.map((p) => React.createElement('button', {
-          key: p.name,
-          disabled: isTimeTravel,
-          style: { ...btn(false, '#94a3b8', isTimeTravel), padding: '2px 6px', fontSize: '9px', color: isTimeTravel ? '#475569' : '#cbd5e1', background: '#1e293b' },
-          onClick: () => applyPreset(p)
-        }, p.name))
+        COLOR_PRESETS.map((p) => {
+          const isActive = matchesPreset(p, curPresetRegs);
+          return React.createElement('button', {
+            key: p.name,
+            disabled: isTimeTravel,
+            'aria-pressed': isActive,
+            style: { ...btn(isActive, '#a78bfa', isTimeTravel), padding: '2px 6px', fontSize: '9px' },
+            onClick: () => applyPreset(p)
+          }, p.name);
+        })
       )
     ),
 

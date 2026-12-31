@@ -152,9 +152,9 @@ flowchart LR
 | **Test 6: 内蔵波形 + `ALSA` + DMA 検査** | 4 波形（Saw/Square/Sine/Triangle）で `ALSA` へ出力（計 `2,048` フレーム）しキャッシュ同期違反を確認 | ビット完全一致 ＋ `ZERO_VIOLATIONS` |
 
 ### 2. 対話型評価（`fbb lab` / 5 つの DPPA ペイン）
-- **`sl-rack-pane` (SoundLab DSP Rack)**: `dsp_ctrl0` レジスタの操作（生値・Hex・Q8.8 併記、`EXT_PAUSE` 保持）、ソース切替、Bypass、Reset DSP、単体検証 `Verify` 6 種＋音色 `Color` 4 種プリセット、`20〜4000 Hz` 基準周波数、Time-Travel 中の Read-Only インターロック
+- **`sl-rack-pane` (SoundLab DSP Rack)**: `dsp_ctrl0` レジスタの操作（生値・Hex・Q8.8 併記、`EXT_PAUSE` 保持）、ソース切替、Bypass、Reset DSP、単体検証 `Verify` 6 種＋音色 `Color` 4 種プリセット（実レジスタ完全一致時のみアクティブ強調、手動調整で自動解除）、`20〜4000 Hz` 基準周波数、Time-Travel 中の Read-Only インターロック
 - **`sl-media-pane` (SoundLab Media & Test Signals)**: 評価用テスト信号（`Noise` / `Sweep` / `Impulse` / `Demo Arp`）およびローカル MP4 / MP3 / WAV（`decodeAudioData(48kHz)`、`ffmpeg` 不要）の `audio_src` 投入、リングバッファ水位表示（`SRC_WR_POS - SRC_RD_POS`）、再生 / 停止 / シーク / ループ、ミュート済み `<video>` 同期表示、Time-Travel 中の Read-Only インターロック
-- **`sl-scope-pane` (SoundLab Scope & Spectrum)**: ゼロクロストリガ波形、`1024-pt` Hann FFT（`46.9 Hz/bin`、dBFS / Hz 目盛、`0–12k` / `0–24k` 切替）、**`Sync:Audio`（`lastRenderedAudioRef` による `AudioWorklet` 実 DAC 出力同期＋`Auto` レイテンシ補正＋手動 `Delay 0–1000 ms`）/ `Sync:Live`（受信生 `audio:pcm`）切替**、`Hold Ref` による適用前後スペクトル＆波形比較、`IN→OUT` 数値サマリ、**`C-Shim ALSA` ＋ `Browser AudioWorklet` の二重バッファ・アンダーラン・実測 `DAC OUT` レイテンシ表示**
+- **`sl-scope-pane` (SoundLab Scope & Spectrum)**: ゼロクロストリガ波形、`1024-pt` Hann FFT（`46.9 Hz/bin`、dBFS / Hz 目盛、`0–12k` / `0–24k` 切替）、**`Sync:Audio`（`lastRenderedAudioRef` による `AudioWorklet` 実 DAC 出力同期＋`Auto` レイテンシ補正＋手動 `Delay 0–1000 ms`、`Save Layout` 永続化対応）/ `Sync:Live`（受信生 `audio:pcm`）切替**、`Hold Ref` による適用前後スペクトル＆波形比較、`IN→OUT` 数値サマリ、**`C-Shim ALSA` ＋ `Browser AudioWorklet` の二重バッファ・アンダーラン・実測 `DAC OUT` レイテンシ表示**
 - **`sl-ai-pane` (SoundLab AI Analyzer)**: `/tmp/fbb_scenario_telemetry.json` の監視（内蔵波形時の未計測 `in_*` は `null` 扱い）、3×4 メトリクスグリッド（`ALSA` / `BR` / `SRC` / `TR` 含む）、変更前後および `underrun`/`trim`/`drop` 発生時の自動トレース（最大 60 件）、`Copy MD` / `Copy JSON` / Markdown エクスポート、自由入力プロンプト（日本語 IME 対応）でのローカル Ollama 解析
 - **`sl-sweep-pane` (SoundLab Sweep & Bode)**: 実 Verilator RTL を自動駆動する特性評価ペイン（**Bode 線図 `50 Hz〜12 kHz`** 対 1 次 IIR 理想曲線 / **Filter Sweep** 一括定量チェック / **SQNR・THD・DC** 計測、`Copy MD` レポート出力、計測後のレジスタ自動復元、Time-Travel ロック）
 
@@ -180,7 +180,7 @@ flowchart LR
 ```
 
 > [!NOTE]
-> 外部 MP4 読み込み時は、動画本体の音声をミュートした上で抽出 PCM を RTL DSP → `ALSA` → `AudioWorklet` 経由で再生します。映像プレビューは `SoundLab Media & Test Signals` 内に **`SRC_RD_POS`（SHM 実測値）から後段バッファ遅延（`ALSA` + `AudioWorklet`）のみを差し引いた実再生位置基準**（二重計上なし、`playbackRate` 微調整＋`A/V Δ` 表示＋`Video Offset ±500 ms` 微調整）で同期表示され、`HDMI Output` には RTL 処理後の波形プレビューが表示されます（F-BB コア隔離原則を維持するため）。
+> 外部 MP4 読み込み時は、動画本体の音声をミュートした上で抽出 PCM を RTL DSP → `ALSA` → `AudioWorklet` 経由で再生します。映像プレビューは `SoundLab Media & Test Signals` 内に **`SRC_RD_POS`（SHM 実測値）から後段バッファ遅延（`ALSA` + `AudioWorklet`）のみを差し引いた実再生位置基準**（二重計上なし、`playbackRate` 微調整＋`A/V Δ` 表示＋`Video Offset ±1000 ms` 微調整（`Save Layout` 永続化対応）で同期表示され、`HDMI Output` には RTL 処理後の波形プレビューが表示されます（F-BB コア隔離原則を維持するため）。
 
 ## ライセンス
 MIT License（[LICENSE](./LICENSE) 参照）
