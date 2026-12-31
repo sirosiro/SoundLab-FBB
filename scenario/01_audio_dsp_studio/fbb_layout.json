@@ -15,7 +15,7 @@
                                 "activeView": "sl-ai-pane",
                                 "id": "1"
                             },
-                            "size": 558
+                            "size": 508
                         },
                         {
                             "type": "leaf",
@@ -28,10 +28,10 @@
                                 "activeView": "sl-sweep-pane",
                                 "id": "2"
                             },
-                            "size": 771
+                            "size": 701
                         }
                     ],
-                    "size": 507
+                    "size": 455
                 },
                 {
                     "type": "branch",
@@ -45,7 +45,7 @@
                                 "activeView": "sl-scope-pane",
                                 "id": "3"
                             },
-                            "size": 630
+                            "size": 573
                         },
                         {
                             "type": "leaf",
@@ -58,10 +58,10 @@
                                 "activeView": "sl-rack-pane",
                                 "id": "5"
                             },
-                            "size": 699
+                            "size": 636
                         }
                     ],
-                    "size": 1018
+                    "size": 913
                 },
                 {
                     "type": "branch",
@@ -75,7 +75,7 @@
                                 "activeView": "sl-media-pane",
                                 "id": "6"
                             },
-                            "size": 843
+                            "size": 767
                         },
                         {
                             "type": "branch",
@@ -89,7 +89,7 @@
                                         "activeView": "hdmiOutput",
                                         "id": "4"
                                     },
-                                    "size": 437
+                                    "size": 392
                                 },
                                 {
                                     "type": "leaf",
@@ -100,19 +100,19 @@
                                         "activeView": "chaosEngine",
                                         "id": "7"
                                     },
-                                    "size": 438
+                                    "size": 392
                                 }
                             ],
-                            "size": 486
+                            "size": 442
                         }
                     ],
-                    "size": 875
+                    "size": 784
                 }
             ],
-            "size": 1329
+            "size": 1209
         },
-        "width": 2400,
-        "height": 1329,
+        "width": 2152,
+        "height": 1209,
         "orientation": "HORIZONTAL"
     },
     "panels": {
@@ -225,10 +225,10 @@
         "hiddenTraceKeys": {},
         "panes": {
             "sl-scope-pane": {
-                "manualDelayMs": 600
+                "manualDelayMs": 450
             },
             "sl-media-pane": {
-                "avOffsetMs": -560
+                "avOffsetMs": -680
             }
         },
         "chaos": {

@@ -34,7 +34,7 @@ function readU32(regMap, name, fallback = 0) {
 function sanitizeMediaState(raw) {
   const n = Number(raw?.avOffsetMs);
   if (!Number.isFinite(n)) return { avOffsetMs: 0 };
-  const clamped = Math.max(-1000, Math.min(1000, Math.round(n / 10) * 10));
+  const clamped = Math.max(-1000, Math.min(1000, Math.round(n)));
   return { avOffsetMs: clamped };
 }
 
@@ -715,28 +715,28 @@ export default function SoundLabMediaPane() {
         React.createElement('span', { style: { whiteSpace: 'nowrap', minWidth: '112px' }, title: 'Fine-tune video timing relative to audio (+ms advances video, -ms delays video)' }, `Video Offset: ${avOffsetMs >= 0 ? '+' : ''}${avOffsetMs}ms`),
         React.createElement('button', {
           type: 'button',
-          'aria-label': 'Decrease video offset by 10ms',
-          title: 'Decrease video offset by 10 ms',
+          'aria-label': 'Decrease video offset by 1ms',
+          title: 'Decrease video offset by 1 ms',
           disabled: avOffsetMs <= -1000,
           style: { ...btnStyle(false, '#64748b', avOffsetMs <= -1000), padding: '1px 6px', fontSize: '10px', lineHeight: '1.1' },
-          onClick: () => setAvOffsetMs((v) => Math.max(-1000, v - 10)),
+          onClick: () => setAvOffsetMs((v) => Math.max(-1000, v - 1)),
         }, '-'),
         React.createElement('input', {
           type: 'range',
           min: -1000,
           max: 1000,
-          step: 10,
+          step: 1,
           value: avOffsetMs,
-          onChange: (e) => setAvOffsetMs(Math.max(-1000, Math.min(1000, Number(e.target.value) || 0))),
+          onChange: (e) => setAvOffsetMs(Math.max(-1000, Math.min(1000, Math.round(Number(e.target.value) || 0)))),
           style: { flex: 1, minWidth: '60px', accentColor: '#22d3ee', cursor: 'pointer', margin: 0, height: '12px' },
         }),
         React.createElement('button', {
           type: 'button',
-          'aria-label': 'Increase video offset by 10ms',
-          title: 'Increase video offset by 10 ms',
+          'aria-label': 'Increase video offset by 1ms',
+          title: 'Increase video offset by 1 ms',
           disabled: avOffsetMs >= 1000,
           style: { ...btnStyle(false, '#64748b', avOffsetMs >= 1000), padding: '1px 6px', fontSize: '10px', lineHeight: '1.1' },
-          onClick: () => setAvOffsetMs((v) => Math.min(1000, v + 10)),
+          onClick: () => setAvOffsetMs((v) => Math.min(1000, v + 1)),
         }, '+'),
         React.createElement('button', {
           type: 'button',
