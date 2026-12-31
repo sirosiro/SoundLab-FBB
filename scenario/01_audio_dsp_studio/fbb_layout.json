@@ -208,7 +208,7 @@
             "title": "Chaos & Fault Injection"
         }
     },
-    "activeGroup": "6",
+    "activeGroup": "4",
     "_fbb_pane_state": {
         "tracer": {
             "selectedGroup": "ALL",
@@ -258,7 +258,7 @@
         },
         "hdmi": {
             "fps": 20,
-            "audio": true
+            "audio": false
         }
     }
 }
