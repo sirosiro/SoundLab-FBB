@@ -3,9 +3,9 @@ SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 if [ "$FBB_ACTIVE" = "1" ]; then
     cd "$SCRIPT_DIR"
     if [ "$VFPGA_INTERACTIVE" = "1" ]; then
-        ./test_bin
+        exec ./test_bin
     else
-        ./test_bin --batch
+        exec ./test_bin --batch
     fi
 else
     FBB_ROOT="${FBB_ROOT:-/workspaces/FPGA-BoardlessBench}"

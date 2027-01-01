@@ -2,6 +2,7 @@
 export const minApiVersion = 1;
 
 const MAX_TRACE = 60;
+const MAX_MESSAGES = 40;
 const WAVES = ['Saw', 'Square', 'Sine', 'Triangle'];
 
 function fmt(val, digits = 2, fallback = '-') {
@@ -398,13 +399,26 @@ export default function SoundLabAiPane() {
 
   const tlmRef = useRef(null);
   const brAudioRef = useRef(null);
-  const prevBrCountsRef = useRef({ ur: 0, tr: 0, dr: 0 });
+  const prevBrCountsRef = useRef(null);
   const lastSigRef = useRef('');
   const lastAutoTsRef = useRef(0);
   const abortRef = useRef(null);
+  const mountedRef = useRef(true);
+  const copyTimerRef = useRef(null);
+  const copiedTimerRef = useRef(null);
   const chatEndRef = useRef(null);
   const isComposingRef = useRef(false);
   const lastCompositionEndRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      abortRef.current?.abort();
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
+    };
+  }, []);
 
   // Cross-browser Japanese IME composition guard (Chrome/Firefox/Edge + macOS Safari WebKit)
   const imeCompositionProps = {
@@ -431,6 +445,10 @@ export default function SoundLabAiPane() {
     const tr = Number(brAudio.trims || 0);
     const dr = Number(brAudio.drops || 0);
     const prev = prevBrCountsRef.current;
+    if (!prev) {
+      prevBrCountsRef.current = { ur, tr, dr };
+      return;
+    }
     let evtTag = '';
     if (ur > prev.ur) evtTag = 'underrun';
     else if (tr > prev.tr) evtTag = 'trim';
@@ -503,8 +521,13 @@ export default function SoundLabAiPane() {
   };
 
   const flashCopyStatus = (label) => {
+    if (!mountedRef.current) return;
     setCopyStatus(label);
-    setTimeout(() => setCopyStatus(''), 1600);
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = setTimeout(() => {
+      copyTimerRef.current = null;
+      if (mountedRef.current) setCopyStatus('');
+    }, 1600);
   };
 
   const handleSnapshotNow = () => {
@@ -580,10 +603,11 @@ export default function SoundLabAiPane() {
 
     const userMsgId = `u_${Date.now()}`;
     const asstId = `a_${Date.now() + 1}`;
+    const usedModel = model;
     setMessages((prev) => prev.concat(
       { id: userMsgId, role: 'user', content: modeLabel === 'custom' ? trimmed : `[${modeLabel}] ${trimmed}` },
-      { id: asstId, role: 'assistant', content: '' }
-    ));
+      { id: asstId, role: 'assistant', model: usedModel, content: '' }
+    ).slice(-MAX_MESSAGES));
     setPrompt('');
     setStreaming(true);
 
@@ -600,7 +624,7 @@ export default function SoundLabAiPane() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          model,
+          model: usedModel,
           messages: apiMessages,
           stream: true,
           think: false,
@@ -616,7 +640,9 @@ export default function SoundLabAiPane() {
       if (!reader) {
         const data = await res.json();
         const text = data.message?.content || data.response || '(Empty response)';
-        setMessages((prev) => prev.map((m) => (m.id === asstId ? { ...m, content: text } : m)));
+        if (mountedRef.current) {
+          setMessages((prev) => prev.map((m) => (m.id === asstId ? { ...m, content: text } : m)));
+        }
       } else {
         const decoder = new TextDecoder();
         let buffer = '';
@@ -636,23 +662,27 @@ export default function SoundLabAiPane() {
               const delta = chunk.message?.content || '';
               if (delta) {
                 acc += delta;
-                setMessages((prev) => prev.map((m) => (m.id === asstId ? { ...m, content: acc } : m)));
+                if (mountedRef.current) {
+                  setMessages((prev) => prev.map((m) => (m.id === asstId ? { ...m, content: acc } : m)));
+                }
               }
             } catch (pe) {
               if (pe.message && !pe.message.includes('JSON')) throw pe;
             }
           }
         }
-        if (!acc.trim()) {
+        if (!acc.trim() && mountedRef.current) {
           setMessages((prev) => prev.map((m) => (m.id === asstId ? { ...m, content: '(Empty response)' } : m)));
         }
       }
     } catch (err) {
-      const msg = err.name === 'AbortError' ? '（中断しました）' : `エラー: ${err.message || err}`;
-      setMessages((prev) => prev.map((m) => (m.id === asstId ? { ...m, content: (m.content ? m.content + '\n\n' : '') + msg } : m)));
+      if (mountedRef.current) {
+        const msg = err.name === 'AbortError' ? '（中断しました）' : `エラー: ${err.message || err}`;
+        setMessages((prev) => prev.map((m) => (m.id === asstId ? { ...m, content: (m.content ? m.content + '\n\n' : '') + msg } : m)));
+      }
     } finally {
       abortRef.current = null;
-      setStreaming(false);
+      if (mountedRef.current) setStreaming(false);
     }
   };
 
@@ -773,14 +803,18 @@ export default function SoundLabAiPane() {
               }
             },
               React.createElement('div', { style: { display: 'flex', justifyContent: 'space-between', marginBottom: '2px', fontSize: '9px', color: '#94a3b8' } },
-                React.createElement('span', null, m.role === 'user' ? 'YOU' : `OLLAMA (${model})`),
+                React.createElement('span', null, m.role === 'user' ? 'YOU' : `OLLAMA (${m.model || model})`),
                 m.role === 'assistant' && m.content && React.createElement('button', {
                   style: { background: 'transparent', border: 'none', color: '#38bdf8', fontSize: '9px', cursor: 'pointer', padding: 0 },
                   onClick: async () => {
                     const ok = await copyTextSafe(m.content);
-                    if (ok) {
+                    if (ok && mountedRef.current) {
                       setCopiedId(m.id);
-                      setTimeout(() => setCopiedId(null), 1200);
+                      if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
+                      copiedTimerRef.current = setTimeout(() => {
+                        copiedTimerRef.current = null;
+                        if (mountedRef.current) setCopiedId(null);
+                      }, 1200);
                     }
                   },
                 }, copiedId === m.id ? 'Copied!' : 'Copy')

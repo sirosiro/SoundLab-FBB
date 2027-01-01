@@ -46,9 +46,9 @@ module vfpga_top (
     localparam [14:0] DELAY_BUF_DEPTH     = 15'd16384;
 
     // Control registers
-    reg [31:0] reg_ctrl_flags;     // bit0: SRC_SELECT (0=synth,1=ext), bit1: BYPASS, bit2: WAVE_GATE
+    reg [31:0] reg_ctrl_flags;     // bit0: SRC_SELECT (0=synth,1=ext), bit1: BYPASS, bit2: WAVE_GATE, bit3: EXT_PAUSE (SW-managed)
     reg [31:0] reg_osc_wave;       // 0=Saw, 1=Square, 2=Sine, 3=Triangle
-    reg [31:0] reg_osc_freq_hz;    // 20..4000 Hz
+    reg [31:0] reg_osc_freq_hz;    // 0..24000 Hz (UI 20..4000, Bode sweep up to 12000)
     reg [31:0] reg_drive;          // Q8.8 (256=1.0x, 0..2048)
     reg [31:0] reg_lpf_alpha;      // Q0.8 (1..256, 256=full open)
     reg [31:0] reg_bc_bits;        // 1..16
@@ -64,18 +64,35 @@ module vfpga_top (
     reg [31:0] reg_xrun_cnt;
     reg [31:0] reg_play_state;
 
-    // DSP internal state
+    // DSP internal state (Stage 1)
     reg [31:0]        phase_acc;
     reg signed [31:0] lpf_state_l;
     reg signed [31:0] lpf_state_r;
     reg [31:0]        bc_cnt;
     reg signed [15:0] bc_hold_l;
     reg signed [15:0] bc_hold_r;
-    reg [31:0]        delay_mem [0:16383];
+
+    // Pipeline registers between Stage 1 (Drive/LPF/Bitcrusher) and Stage 2 (Delay/MasterGain/Bypass)
+    reg               p1_valid;
+    reg               p1_last;
+    reg signed [15:0] p1_in_l;
+    reg signed [15:0] p1_in_r;
+    reg signed [15:0] p1_s3_l;
+    reg signed [15:0] p1_s3_r;
+    reg               p1_dly_valid;
+    reg               p1_fwd_en;
+    reg [31:0]        p1_fwd_data;
+
+    // Dedicated synchronous SDP Block RAM (no async reset, Vivado BRAM inference)
+    (* ram_style = "block" *) reg [31:0] delay_mem [0:16383];
+    reg [31:0]        p1_bram_rdata;
     reg [13:0]        dly_wr_ptr;
     reg [14:0]        dly_count;
 
-    assign s_axis_tready = !m_axis_tvalid || m_axis_tready;
+    // RESET_DSP strobe stalls s_axis_tready for 1 cycle so incoming beats cannot cancel reset
+    wire do_reset = w_en && (addr == ADDR_RESET_DSP) && (w_data != 32'd0);
+    wire pipe_en  = !do_reset && (!m_axis_tvalid || m_axis_tready);
+    assign s_axis_tready = pipe_en;
 
     // MMIO read mux
     always @(*) begin
@@ -261,39 +278,52 @@ module vfpga_top (
     wire signed [15:0] s3_l = bc_take_new ? bc_q_l : bc_hold_l;
     wire signed [15:0] s3_r = bc_take_new ? bc_q_r : bc_hold_r;
 
-    // Stage 4: Delay
-    wire [13:0] dly_len_c = (reg_dly_samples < 32'd1) ? 14'd1 :
-                            (reg_dly_samples > 32'd16383) ? 14'd16383 : reg_dly_samples[13:0];
-    wire [13:0] dly_rd_ptr = dly_wr_ptr - dly_len_c;
-    wire [31:0] dly_raw    = ({1'b0, dly_len_c} <= dly_count) ? delay_mem[dly_rd_ptr] : 32'd0;
+    // Stage 4: Delay (synchronous SDP BRAM read in Stage 1, RAW-bypass & mix in Stage 2)
+    wire [13:0] dly_len_c   = (reg_dly_samples < 32'd1) ? 14'd1 :
+                              (reg_dly_samples > 32'd16383) ? 14'd16383 : reg_dly_samples[13:0];
+    wire [13:0] eff_wr_ptr  = p1_valid ? (dly_wr_ptr + 14'd1) : dly_wr_ptr;
+    wire [14:0] eff_dly_cnt = (p1_valid && (dly_count < DELAY_BUF_DEPTH)) ? (dly_count + 15'd1) : dly_count;
+    wire [13:0] dly_rd_addr = eff_wr_ptr - dly_len_c;
+
+    wire [31:0] dly_raw = p1_dly_valid ? (p1_fwd_en ? p1_fwd_data : p1_bram_rdata) : 32'd0;
     wire signed [15:0] dly_l = $signed(dly_raw[15:0]);
     wire signed [15:0] dly_r = $signed(dly_raw[31:16]);
 
     wire [8:0] fb_c = (reg_dly_feedback > 32'd230) ? 9'd230 : reg_dly_feedback[8:0];
-    wire signed [31:0] s3_l32  = {{16{s3_l[15]}}, s3_l};
-    wire signed [31:0] s3_r32  = {{16{s3_r[15]}}, s3_r};
-    wire signed [31:0] dly_l32 = {{16{dly_l[15]}}, dly_l};
-    wire signed [31:0] dly_r32 = {{16{dly_r[15]}}, dly_r};
-    wire signed [31:0] fb_sum_l = s3_l32 + ((dly_l32 * $signed({1'b0, fb_c})) >>> 8);
-    wire signed [31:0] fb_sum_r = s3_r32 + ((dly_r32 * $signed({1'b0, fb_c})) >>> 8);
-    wire signed [15:0] fb_wr_l  = clamp16(fb_sum_l);
-    wire signed [15:0] fb_wr_r  = clamp16(fb_sum_r);
+    wire signed [31:0] p1_s3_l32 = {{16{p1_s3_l[15]}}, p1_s3_l};
+    wire signed [31:0] p1_s3_r32 = {{16{p1_s3_r[15]}}, p1_s3_r};
+    wire signed [31:0] dly_l32   = {{16{dly_l[15]}}, dly_l};
+    wire signed [31:0] dly_r32   = {{16{dly_r[15]}}, dly_r};
+    wire signed [31:0] fb_sum_l  = p1_s3_l32 + ((dly_l32 * $signed({1'b0, fb_c})) >>> 8);
+    wire signed [31:0] fb_sum_r  = p1_s3_r32 + ((dly_r32 * $signed({1'b0, fb_c})) >>> 8);
+    wire signed [15:0] fb_wr_l   = clamp16(fb_sum_l);
+    wire signed [15:0] fb_wr_r   = clamp16(fb_sum_r);
 
     wire [8:0] wet_c = (reg_dly_mix > 32'd256) ? 9'd256 : reg_dly_mix[8:0];
     wire [8:0] dry_c = 9'd256 - wet_c;
-    wire signed [31:0] mix_l = ($signed({{16{s3_l[15]}}, s3_l}) * $signed({1'b0, dry_c}) +
+    wire signed [31:0] mix_l = ($signed({{16{p1_s3_l[15]}}, p1_s3_l}) * $signed({1'b0, dry_c}) +
                                 $signed({{16{dly_l[15]}}, dly_l}) * $signed({1'b0, wet_c})) >>> 8;
-    wire signed [31:0] mix_r = ($signed({{16{s3_r[15]}}, s3_r}) * $signed({1'b0, dry_c}) +
+    wire signed [31:0] mix_r = ($signed({{16{p1_s3_r[15]}}, p1_s3_r}) * $signed({1'b0, dry_c}) +
                                 $signed({{16{dly_r[15]}}, dly_r}) * $signed({1'b0, wet_c})) >>> 8;
     wire signed [15:0] s4_l = clamp16(mix_l);
     wire signed [15:0] s4_r = clamp16(mix_r);
 
-    // Stage 5: Master Gain + Non-destructive Bypass Mux
+    // Stage 5: Master Gain + Non-destructive Bypass Mux (aligned with Stage 2 p1_in)
     wire [9:0] gain_c = (reg_master_gain > 32'd512) ? 10'd512 : reg_master_gain[9:0];
     wire signed [31:0] mg_l = ($signed({{16{s4_l[15]}}, s4_l}) * $signed({1'b0, gain_c})) >>> 8;
     wire signed [31:0] mg_r = ($signed({{16{s4_r[15]}}, s4_r}) * $signed({1'b0, gain_c})) >>> 8;
-    wire signed [15:0] out_l = bypass_en ? in_l : clamp16(mg_l);
-    wire signed [15:0] out_r = bypass_en ? in_r : clamp16(mg_r);
+    wire signed [15:0] out_l = bypass_en ? p1_in_l : clamp16(mg_l);
+    wire signed [15:0] out_r = bypass_en ? p1_in_r : clamp16(mg_r);
+
+    // Dedicated synchronous BRAM access block (no async reset)
+    always @(posedge clk) begin
+        if (pipe_en && p1_valid) begin
+            delay_mem[dly_wr_ptr] <= {fb_wr_r, fb_wr_l};
+        end
+        if (pipe_en && s_axis_tvalid) begin
+            p1_bram_rdata <= delay_mem[dly_rd_addr];
+        end
+    end
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -321,6 +351,17 @@ module vfpga_top (
             bc_cnt        <= 32'd0;
             bc_hold_l     <= 16'sd0;
             bc_hold_r     <= 16'sd0;
+
+            p1_valid      <= 1'b0;
+            p1_last       <= 1'b0;
+            p1_in_l       <= 16'sd0;
+            p1_in_r       <= 16'sd0;
+            p1_s3_l       <= 16'sd0;
+            p1_s3_r       <= 16'sd0;
+            p1_dly_valid  <= 1'b0;
+            p1_fwd_en     <= 1'b0;
+            p1_fwd_data   <= 32'd0;
+
             dly_wr_ptr    <= 14'd0;
             dly_count     <= 15'd0;
 
@@ -347,48 +388,72 @@ module vfpga_top (
                     ADDR_FRAMES_OUT:     reg_frames_out   <= w_data;
                     ADDR_XRUN_CNT:       reg_xrun_cnt     <= w_data;
                     ADDR_PLAY_STATE:     reg_play_state   <= w_data;
-                    ADDR_RESET_DSP: begin
-                        if (w_data != 32'd0) begin
-                            phase_acc   <= 32'd0;
-                            lpf_state_l <= 32'sd0;
-                            lpf_state_r <= 32'sd0;
-                            bc_cnt      <= 32'd0;
-                            bc_hold_l   <= 16'sd0;
-                            bc_hold_r   <= 16'sd0;
-                            dly_wr_ptr  <= 14'd0;
-                            dly_count   <= 15'd0;
-                        end
-                    end
+                    ADDR_RESET_DSP:      ; // Handled exclusively by do_reset below
                     default: ;
                 endcase
             end
 
-            if (s_axis_tvalid && s_axis_tready) begin
-                // Advance DSP state on every accepted beat
-                if (!src_sel) begin
-                    phase_acc <= phase_acc + phase_inc;
-                end
-                lpf_state_l <= lpf_next_l;
-                lpf_state_r <= lpf_next_r;
-                if (bc_take_new) begin
-                    bc_hold_l <= bc_q_l;
-                    bc_hold_r <= bc_q_r;
-                    bc_cnt    <= (hold_c > 32'd1) ? (hold_c - 32'd1) : 32'd0;
-                end else begin
-                    bc_cnt <= bc_cnt - 32'd1;
-                end
-                delay_mem[dly_wr_ptr] <= {fb_wr_r, fb_wr_l};
-                dly_wr_ptr <= dly_wr_ptr + 14'd1;
-                if (dly_count < DELAY_BUF_DEPTH) begin
-                    dly_count <= dly_count + 15'd1;
-                end
-
-                m_axis_tdata  <= {out_r, out_l};
-                m_axis_tvalid <= 1'b1;
-                m_axis_tlast  <= s_axis_tlast;
-            end else if (m_axis_tvalid && m_axis_tready) begin
+            if (do_reset) begin
+                // Priority synchronous clear (s_axis_tready=0 on this cycle)
+                phase_acc     <= 32'd0;
+                lpf_state_l   <= 32'sd0;
+                lpf_state_r   <= 32'sd0;
+                bc_cnt        <= 32'd0;
+                bc_hold_l     <= 16'sd0;
+                bc_hold_r     <= 16'sd0;
+                p1_valid      <= 1'b0;
+                p1_last       <= 1'b0;
+                p1_dly_valid  <= 1'b0;
+                p1_fwd_en     <= 1'b0;
+                p1_fwd_data   <= 32'd0;
+                dly_wr_ptr    <= 14'd0;
+                dly_count     <= 15'd0;
                 m_axis_tvalid <= 1'b0;
                 m_axis_tlast  <= 1'b0;
+            end else if (pipe_en) begin
+                // Stage 2: consume p1_valid into Delay write + Master Gain + m_axis
+                if (p1_valid) begin
+                    dly_wr_ptr <= dly_wr_ptr + 14'd1;
+                    if (dly_count < DELAY_BUF_DEPTH) begin
+                        dly_count <= dly_count + 15'd1;
+                    end
+                    m_axis_tdata  <= {out_r, out_l};
+                    m_axis_tvalid <= 1'b1;
+                    m_axis_tlast  <= p1_last;
+                end else begin
+                    m_axis_tvalid <= 1'b0;
+                    m_axis_tlast  <= 1'b0;
+                end
+
+                // Stage 1: accept new s_axis beat into Drive/LPF/Bitcrusher + BRAM read address
+                if (s_axis_tvalid) begin
+                    if (!src_sel) begin
+                        phase_acc <= phase_acc + phase_inc;
+                    end
+                    lpf_state_l <= lpf_next_l;
+                    lpf_state_r <= lpf_next_r;
+                    if (bc_take_new) begin
+                        bc_hold_l <= bc_q_l;
+                        bc_hold_r <= bc_q_r;
+                        bc_cnt    <= (hold_c > 32'd1) ? (hold_c - 32'd1) : 32'd0;
+                    end else begin
+                        bc_cnt <= bc_cnt - 32'd1;
+                    end
+                    p1_valid     <= 1'b1;
+                    p1_last      <= s_axis_tlast;
+                    p1_in_l      <= in_l;
+                    p1_in_r      <= in_r;
+                    p1_s3_l      <= s3_l;
+                    p1_s3_r      <= s3_r;
+                    p1_dly_valid <= ({1'b0, dly_len_c} <= eff_dly_cnt);
+                    p1_fwd_en    <= p1_valid && (dly_rd_addr == dly_wr_ptr);
+                    p1_fwd_data  <= {fb_wr_r, fb_wr_l};
+                end else begin
+                    p1_valid     <= 1'b0;
+                    p1_last      <= 1'b0;
+                    p1_dly_valid <= 1'b0;
+                    p1_fwd_en    <= 1'b0;
+                end
             end
         end
     end

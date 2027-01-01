@@ -55,7 +55,8 @@ function computeFftDb(samples) {
   const bins = FFT_N >> 1;
   const db = new Float32Array(bins);
   for (let i = 0; i < bins; i++) {
-    const mag = (Math.sqrt(re[i] * re[i] + im[i] * im[i]) * 2) / HANN_SUM;
+    const scale = i === 0 ? 1 : 2;
+    const mag = (Math.sqrt(re[i] * re[i] + im[i] * im[i]) * scale) / HANN_SUM;
     const val = mag > 1e-6 ? 20 * Math.log10(mag) : DB_FLOOR;
     db[i] = Math.max(DB_FLOOR, Math.min(0, val));
   }
@@ -106,8 +107,10 @@ export default function SoundLabScopePane() {
     if (rev === lastPaneStateRevRef.current) return;
     lastPaneStateRevRef.current = rev;
     const restored = sanitizeScopeState(dashboard?.pluginPaneStates?.['sl-scope-pane']);
-    suppressDelayPublishRef.current = true;
-    setManualDelayMs(restored.manualDelayMs);
+    if (restored.manualDelayMs !== manualDelayMsRef.current) {
+      suppressDelayPublishRef.current = true;
+      setManualDelayMs(restored.manualDelayMs);
+    }
   }, [dashboard?.paneStateRevision, dashboard?.pluginPaneStates]);
 
   // Publish manualDelayMs to F-BB generic DPPA layout state (debounced, persisted by Save Layout)
@@ -394,6 +397,8 @@ export default function SoundLabScopePane() {
         const last = q.length > 0 ? q[q.length - 1] : null;
         if (last && (incoming.seq < last.seq || (incoming.renderTime > 0 && last.renderTime > 0 && incoming.renderTime < last.renderTime))) {
           q.length = 0;
+          lastDrawnTapSeqRef.current = 0;
+          activeTapRef.current = null;
         }
         q.push(incoming);
         lastEnqueuedSeqRef.current = incoming.seq;

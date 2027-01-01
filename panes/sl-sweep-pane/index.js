@@ -169,19 +169,28 @@ function analyzeToneQuality(samples) {
     pwr[i] = re[i] * re[i] + im[i] * im[i];
     if (pwr[i] > pwr[peakBin]) peakBin = i;
   }
-  // Integrate Hann mainlobe (±2 bins around fundamental)
+  // Integrate Hann mainlobe (±lobe bins around fundamental, avoiding DC/overlap at <= 100 Hz)
+  const lobe = Math.min(2, Math.max(1, Math.floor(peakBin / 2)));
+  const visited = new Uint8Array(bins);
   let fundPwr = 0;
   let totalPwr = 0;
   for (let i = 2; i < bins; i++) {
     totalPwr += pwr[i];
-    if (Math.abs(i - peakBin) <= 2) fundPwr += pwr[i];
+    if (Math.abs(i - peakBin) <= lobe) {
+      fundPwr += pwr[i];
+      visited[i] = 1;
+    }
   }
   let harmPwr = 0;
   for (let h = 2; h <= 8; h++) {
     const center = peakBin * h;
     if (center >= bins - 2) break;
-    for (let k = -2; k <= 2; k++) {
-      if (center + k >= 2 && center + k < bins) harmPwr += pwr[center + k];
+    for (let k = -lobe; k <= lobe; k++) {
+      const idx = center + k;
+      if (idx >= 2 && idx < bins && !visited[idx]) {
+        harmPwr += pwr[idx];
+        visited[idx] = 1;
+      }
     }
   }
   const noiseDistPwr = Math.max(1e-18, totalPwr - fundPwr);
@@ -228,12 +237,18 @@ export default function SoundLabSweepPane() {
   const [resizeTick, setResizeTick] = useState(0);
 
   const dspRef = useRef(dsp);
+  const timeTravelRef = useRef(isTimeTravel);
+  const runningRef = useRef(false);
   const abortRef = useRef(false);
   const captureRef = useRef(null);
   const bodeWrapRef = useRef(null);
   const bodeCanvasRef = useRef(null);
 
   useEffect(() => { dspRef.current = dsp; });
+  useEffect(() => {
+    timeTravelRef.current = isTimeTravel;
+    if (isTimeTravel) abortRef.current = true;
+  }, [isTimeTravel]);
 
   // Capture live PCM samples from socket stream (independent of Audio: ON/OFF)
   useEffect(() => {
@@ -282,13 +297,15 @@ export default function SoundLabSweepPane() {
     const cur = dspRef.current || {};
     const snap = {};
     for (const name of REG_NAMES) {
-      snap[name] = readU32(cur, name, 0);
+      if (cur && cur[name] != null) {
+        snap[name] = readU32(cur, name, 0);
+      }
     }
     return snap;
   };
 
   const writeRegs = (obj) => {
-    if (!socket || !socket.emit || isTimeTravel) return;
+    if (!socket || !socket.emit || timeTravelRef.current || !obj || Object.keys(obj).length === 0) return;
     socket.emit('mmio:write', { deviceName: 'dsp_ctrl0', registers: obj });
   };
 
@@ -320,7 +337,7 @@ export default function SoundLabSweepPane() {
       setStatusMsg('WebSocket disconnected');
       return false;
     }
-    if (isTimeTravel) {
+    if (timeTravelRef.current) {
       setStatusLevel('warn');
       setStatusMsg('Unavailable during Time-Travel');
       return false;
@@ -330,18 +347,20 @@ export default function SoundLabSweepPane() {
 
   // Mode 1: Bode Plot (LPF frequency response vs exact float 1-pole IIR ideal)
   const runBodeSweep = async () => {
-    if (running || !ensureStream()) return;
+    if (runningRef.current || !ensureStream()) return;
+    runningRef.current = true;
     abortRef.current = false;
     setRunning(true);
     setStatusMsg('');
     const saved = snapshotRegs();
+    const savedFlags = saved.CTRL_FLAGS ?? FLAG_WAVE_GATE;
     const targetAlpha = bodeAlphaMode === 'current'
       ? Math.max(1, Math.min(256, saved.LPF_ALPHA || 180))
       : Number(bodeAlphaMode);
 
     try {
       const baseCfg = {
-        CTRL_FLAGS: (saved.CTRL_FLAGS & ~(FLAG_SRC_SELECT | FLAG_BYPASS)) | FLAG_WAVE_GATE,
+        CTRL_FLAGS: (savedFlags & ~(FLAG_SRC_SELECT | FLAG_BYPASS)) | FLAG_WAVE_GATE,
         OSC_WAVE: 2, // Sine
         DRIVE: 256,
         SOFT_CLIP: 1,
@@ -413,8 +432,9 @@ export default function SoundLabSweepPane() {
       }
     } finally {
       const restore = { ...saved };
-      if ((saved.CTRL_FLAGS & FLAG_EXT_PAUSE) !== 0) restore.RESET_DSP = 1;
-      writeRegs(restore);
+      if (((saved.CTRL_FLAGS ?? 0) & FLAG_EXT_PAUSE) !== 0) restore.RESET_DSP = 1;
+      if (Object.keys(restore).length > 0) writeRegs(restore);
+      runningRef.current = false;
       setProgressText('');
       setRunning(false);
     }
@@ -422,16 +442,18 @@ export default function SoundLabSweepPane() {
 
   // Mode 2: Multi-stage Filter Parameter Sweep Table
   const runFilterSweep = async () => {
-    if (running || !ensureStream()) return;
+    if (runningRef.current || !ensureStream()) return;
+    runningRef.current = true;
     abortRef.current = false;
     setRunning(true);
     setStatusMsg('');
     const saved = snapshotRegs();
+    const savedFlags = saved.CTRL_FLAGS ?? FLAG_WAVE_GATE;
     const rows = [];
 
     try {
       const cleanBase = {
-        CTRL_FLAGS: (saved.CTRL_FLAGS & ~(FLAG_SRC_SELECT | FLAG_BYPASS)) | FLAG_WAVE_GATE,
+        CTRL_FLAGS: (savedFlags & ~(FLAG_SRC_SELECT | FLAG_BYPASS)) | FLAG_WAVE_GATE,
         OSC_WAVE: 2,
         OSC_FREQ_HZ: 220,
         DRIVE: 256,
@@ -526,7 +548,10 @@ export default function SoundLabSweepPane() {
       setStatusLevel(fails === 0 ? 'ok' : 'warn');
       setStatusMsg(fails === 0 ? 'All sweep checks PASS' : `${fails} warning(s)`);
     } finally {
-      writeRegs(saved);
+      const restore = { ...saved };
+      if (((saved.CTRL_FLAGS ?? 0) & FLAG_EXT_PAUSE) !== 0) restore.RESET_DSP = 1;
+      if (Object.keys(restore).length > 0) writeRegs(restore);
+      runningRef.current = false;
       setProgressText('');
       setRunning(false);
     }
@@ -534,7 +559,8 @@ export default function SoundLabSweepPane() {
 
   // Mode 3: Fixed-Point SQNR / THD / DC Snapshot at current register settings
   const runSqnrMeasure = async () => {
-    if (running || !ensureStream()) return;
+    if (runningRef.current || !ensureStream()) return;
+    runningRef.current = true;
     abortRef.current = false;
     setRunning(true);
     setStatusMsg('');
@@ -568,6 +594,7 @@ export default function SoundLabSweepPane() {
       setStatusLevel('ok');
       setStatusMsg('SQNR / THD measurement done');
     } finally {
+      runningRef.current = false;
       setProgressText('');
       setRunning(false);
     }

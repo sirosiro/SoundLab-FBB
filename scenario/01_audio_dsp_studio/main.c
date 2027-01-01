@@ -94,7 +94,7 @@
 #define HDMI_W              256
 #define HDMI_H              256
 
-static volatile bool g_running = true;
+static volatile sig_atomic_t g_running = 1;
 static uint32_t g_src_phys = 0u;
 static uint32_t g_dst_phys = 0u;
 static size_t   g_src_size = 0u;
@@ -102,7 +102,7 @@ static size_t   g_dst_size = 0u;
 
 static void handle_sig(int sig) {
     (void)sig;
-    g_running = false;
+    g_running = 0;
 }
 
 static inline void mmio_write(volatile uint32_t *base, uint32_t off, uint32_t val) {
@@ -260,7 +260,7 @@ static void clear_dma_irq_if_set(volatile uint32_t *dma, uint32_t sr_off) {
 }
 
 /* PG021 AXI DMA Simple-Mode Transfer (with explicit u-dma-buf cache sync) */
-static int run_audio_dma(volatile uint32_t *dma, uint32_t src_off, uint32_t len_bytes) {
+static int run_audio_dma(volatile uint32_t *dma, uint32_t src_off, uint32_t dst_off, uint32_t len_bytes) {
     if (udmabuf_sync(UDMABUF_SRC_DEV, false, src_off, len_bytes, DMA_TO_DEVICE) != 0) return -1;
 
     /* Soft reset ensures clean PG021 idle state and resets channel length latches */
@@ -277,7 +277,7 @@ static int run_audio_dma(volatile uint32_t *dma, uint32_t src_off, uint32_t len_
 
     mmio_write(dma, S2MM_DMACR, DMACR_RS | DMACR_IOC_IRQEN);
     mmio_write(dma, MM2S_DMACR, DMACR_RS | DMACR_IOC_IRQEN);
-    mmio_write(dma, S2MM_DA, g_dst_phys);
+    mmio_write(dma, S2MM_DA, g_dst_phys + dst_off);
     mmio_write(dma, S2MM_LENGTH, len_bytes);
     mmio_write(dma, MM2S_SA, g_src_phys + src_off);
     mmio_write(dma, MM2S_LENGTH, len_bytes);
@@ -302,7 +302,7 @@ static int run_audio_dma(volatile uint32_t *dma, uint32_t src_off, uint32_t len_
                 mmio_read(dma, MM2S_DMASR), mmio_read(dma, S2MM_DMASR));
         return -1;
     }
-    if (udmabuf_sync(UDMABUF_DST_DEV, true, 0u, len_bytes, DMA_FROM_DEVICE) != 0) return -1;
+    if (udmabuf_sync(UDMABUF_DST_DEV, true, dst_off, len_bytes, DMA_FROM_DEVICE) != 0) return -1;
     return 0;
 }
 
@@ -359,7 +359,7 @@ static int alsa_open_and_prepare(void) {
     sw.period_step = 1;
     sw.avail_min = PERIOD_FRAMES;
     sw.start_threshold = PERIOD_FRAMES;
-    sw.stop_threshold = PERIOD_FRAMES * 8u;
+    sw.stop_threshold = PERIOD_FRAMES * 4u;
     if (ioctl(fd, SNDRV_PCM_IOCTL_SW_PARAMS, &sw) < 0) {
         fprintf(stderr, "[ERROR] SNDRV_PCM_IOCTL_SW_PARAMS failed: %s\n", strerror(errno));
         close(fd);
@@ -374,17 +374,45 @@ static int alsa_open_and_prepare(void) {
 }
 
 static int alsa_write_frames(int fd, const void *buf, snd_pcm_uframes_t frames, bool *out_xrun) {
-    struct snd_xferi x;
-    memset(&x, 0, sizeof(x));
-    x.buf = (void *)buf;
-    x.frames = frames;
-    int rc = ioctl(fd, SNDRV_PCM_IOCTL_WRITEI_FRAMES, &x);
-    if (rc < 0 && errno == EPIPE) {
-        if (out_xrun) *out_xrun = true;
-        ioctl(fd, SNDRV_PCM_IOCTL_PREPARE);
-        rc = ioctl(fd, SNDRV_PCM_IOCTL_WRITEI_FRAMES, &x);
+    const uint8_t *p = (const uint8_t *)buf;
+    snd_pcm_uframes_t remaining = frames;
+    int retries = 0;
+
+    while (remaining > 0u) {
+        struct snd_xferi x;
+        memset(&x, 0, sizeof(x));
+        x.buf = (void *)p;
+        x.frames = remaining;
+        if (ioctl(fd, SNDRV_PCM_IOCTL_WRITEI_FRAMES, &x) < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            if (errno == EPIPE) {
+                if (out_xrun) *out_xrun = true;
+                if (++retries > 3 || ioctl(fd, SNDRV_PCM_IOCTL_PREPARE) < 0) {
+                    return -1;
+                }
+                continue;
+            }
+            if (errno == ESTRPIPE) {
+                if (++retries > 3) return -1;
+                if (ioctl(fd, SNDRV_PCM_IOCTL_RESUME) < 0 &&
+                    ioctl(fd, SNDRV_PCM_IOCTL_PREPARE) < 0) {
+                    return -1;
+                }
+                continue;
+            }
+            return -1;
+        }
+        if (x.result <= 0) {
+            return -1;
+        }
+        snd_pcm_uframes_t written = (snd_pcm_uframes_t)x.result;
+        if (written > remaining) written = remaining;
+        p += written * FRAME_BYTES;
+        remaining -= written;
     }
-    return rc;
+    return 0;
 }
 
 /* ============================================================================
@@ -613,7 +641,7 @@ static int run_batch_tests(volatile uint32_t *dma, volatile uint32_t *ctrl,
     reset_dsp_rtl(ctrl); ref_reset(&ref); apply_dsp_cfg(ctrl, &cfg);
     fill_test_tone(src, PERIOD_FRAMES, 440.0, 660.0, 20000.0);
     for (size_t i = 0; i < PERIOD_FRAMES; i++) exp[i] = ref_step(&ref, &cfg, src[i]);
-    if (run_audio_dma(dma, 0u, PERIOD_BYTES) != 0) return 1;
+    if (run_audio_dma(dma, 0u, 0u, PERIOD_BYTES) != 0) return 1;
     if (compare_buffers("Test 1 (Bypass)", dst, exp, PERIOD_FRAMES) != 0) return 1;
     printf("[PASS] Test 1: Non-destructive BYPASS bit-exact round-trip (%u frames)\n", PERIOD_FRAMES);
 
@@ -629,7 +657,7 @@ static int run_batch_tests(volatile uint32_t *dma, volatile uint32_t *ctrl,
         reset_dsp_rtl(ctrl); ref_reset(&ref); apply_dsp_cfg(ctrl, &cfg);
         fill_test_tone(src, PERIOD_FRAMES, 330.0, 550.0, 28000.0);
         for (size_t i = 0; i < PERIOD_FRAMES; i++) exp[i] = ref_step(&ref, &cfg, src[i]);
-        if (run_audio_dma(dma, 0u, PERIOD_BYTES) != 0) return 1;
+        if (run_audio_dma(dma, 0u, 0u, PERIOD_BYTES) != 0) return 1;
         if (compare_buffers(mode ? "Test 2 (Soft Clip)" : "Test 2 (Hard Clip)", dst, exp, PERIOD_FRAMES) != 0) return 1;
     }
     printf("[PASS] Test 2: Drive/Saturation (hard + soft knee) bit-exact match\n");
@@ -648,7 +676,7 @@ static int run_batch_tests(volatile uint32_t *dma, volatile uint32_t *ctrl,
         src[i] = ((uint32_t)(uint16_t)(-v) << 16) | (uint16_t)v;
         exp[i] = ref_step(&ref, &cfg, src[i]);
     }
-    if (run_audio_dma(dma, 0u, PERIOD_BYTES) != 0) return 1;
+    if (run_audio_dma(dma, 0u, 0u, PERIOD_BYTES) != 0) return 1;
     if (compare_buffers("Test 3 (LPF)", dst, exp, PERIOD_FRAMES) != 0) return 1;
     printf("[PASS] Test 3: 1-pole fixed-point LPF bit-exact match\n");
 
@@ -663,7 +691,7 @@ static int run_batch_tests(volatile uint32_t *dma, volatile uint32_t *ctrl,
     reset_dsp_rtl(ctrl); ref_reset(&ref); apply_dsp_cfg(ctrl, &cfg);
     fill_test_tone(src, PERIOD_FRAMES, 880.0, 1320.0, 22000.0);
     for (size_t i = 0; i < PERIOD_FRAMES; i++) exp[i] = ref_step(&ref, &cfg, src[i]);
-    if (run_audio_dma(dma, 0u, PERIOD_BYTES) != 0) return 1;
+    if (run_audio_dma(dma, 0u, 0u, PERIOD_BYTES) != 0) return 1;
     if (compare_buffers("Test 4 (Bitcrusher)", dst, exp, PERIOD_FRAMES) != 0) return 1;
     printf("[PASS] Test 4: Bitcrusher (6-bit, hold=5) bit-exact match\n");
 
@@ -680,13 +708,13 @@ static int run_batch_tests(volatile uint32_t *dma, volatile uint32_t *ctrl,
     src[0] = ((uint32_t)(uint16_t)(int16_t)-24000 << 16) | (uint16_t)24000;
     src[1] = ((uint32_t)(uint16_t)24000 << 16) | (uint16_t)(int16_t)-24000;
     for (size_t i = 0; i < PERIOD_FRAMES; i++) exp[i] = ref_step(&ref, &cfg, src[i]);
-    if (run_audio_dma(dma, 0u, PERIOD_BYTES) != 0) return 1;
+    if (run_audio_dma(dma, 0u, 0u, PERIOD_BYTES) != 0) return 1;
     if (compare_buffers("Test 5 (Delay)", dst, exp, PERIOD_FRAMES) != 0) return 1;
     /* Verify RESET_DSP clears echo tail immediately */
     reset_dsp_rtl(ctrl); ref_reset(&ref);
     memset(src, 0, PERIOD_BYTES);
     for (size_t i = 0; i < PERIOD_FRAMES; i++) exp[i] = ref_step(&ref, &cfg, src[i]);
-    if (run_audio_dma(dma, 0u, PERIOD_BYTES) != 0) return 1;
+    if (run_audio_dma(dma, 0u, 0u, PERIOD_BYTES) != 0) return 1;
     if (compare_buffers("Test 5 (Delay post-reset)", dst, exp, PERIOD_FRAMES) != 0) return 1;
     printf("[PASS] Test 5: Delay (len=128, fb=160, mix=128) + RESET_DSP bit-exact match\n");
 
@@ -705,7 +733,7 @@ static int run_batch_tests(volatile uint32_t *dma, volatile uint32_t *ctrl,
         reset_dsp_rtl(ctrl); ref_reset(&ref); apply_dsp_cfg(ctrl, &cfg);
         memset(src, 0, PERIOD_BYTES);
         for (size_t i = 0; i < PERIOD_FRAMES; i++) exp[i] = ref_step(&ref, &cfg, 0u);
-        if (run_audio_dma(dma, 0u, PERIOD_BYTES) != 0) { close(alsa_fd); return 1; }
+        if (run_audio_dma(dma, 0u, 0u, PERIOD_BYTES) != 0) { close(alsa_fd); return 1; }
         if (compare_buffers("Test 6 (Built-in Synth)", dst, exp, PERIOD_FRAMES) != 0) { close(alsa_fd); return 1; }
         bool xrun = false;
         if (alsa_write_frames(alsa_fd, dst, PERIOD_FRAMES, &xrun) < 0) { close(alsa_fd); return 1; }
@@ -726,7 +754,7 @@ static int run_batch_tests(volatile uint32_t *dma, volatile uint32_t *ctrl,
 
 /* Minimal 256x256 BMP oscilloscope fallback (only updated in built-in synth mode) */
 static void render_scope_bmp(const int16_t *pcm, size_t frames) {
-    uint8_t bmp[54 + HDMI_W * HDMI_H * 3];
+    static uint8_t bmp[54 + HDMI_W * HDMI_H * 3];
     memset(bmp, 0, sizeof(bmp));
     uint32_t fsize = (uint32_t)sizeof(bmp);
     bmp[0] = 'B'; bmp[1] = 'M';
@@ -780,9 +808,29 @@ static void render_scope_bmp(const int16_t *pcm, size_t frames) {
 
     int fd = open(HDMI_BMP_TMP, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd >= 0) {
-        (void)write(fd, bmp, sizeof(bmp));
-        close(fd);
-        rename(HDMI_BMP_TMP, HDMI_BMP_PATH);
+        size_t written = 0;
+        bool write_ok = true;
+        while (written < sizeof(bmp)) {
+            ssize_t n = write(fd, bmp + written, sizeof(bmp) - written);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                write_ok = false;
+                break;
+            }
+            if (n == 0) {
+                write_ok = false;
+                break;
+            }
+            written += (size_t)n;
+        }
+        if (close(fd) != 0) write_ok = false;
+        if (write_ok) {
+            if (rename(HDMI_BMP_TMP, HDMI_BMP_PATH) != 0) {
+                unlink(HDMI_BMP_TMP);
+            }
+        } else {
+            unlink(HDMI_BMP_TMP);
+        }
     }
 }
 
@@ -818,7 +866,8 @@ static void compute_audio_metrics(const int16_t *pcm, size_t frames, AudioMetric
     double diff_sq_l = 0.0;
     int32_t max_jmp_l = 0;
     int16_t max_l = 0, max_r = 0;
-    uint32_t zc = 0, clips = 0, rep_adj = 0;
+    uint32_t zc = 0, rising_zc = 0, clips = 0, rep_adj = 0;
+    double first_rzc_pos = 0.0, last_rzc_pos = 0.0;
     /* 512-bucket hash bitmap to approximate distinct quantization levels cheaply */
     uint8_t seen[64];
     memset(seen, 0, sizeof(seen));
@@ -843,6 +892,13 @@ static void compute_audio_metrics(const int16_t *pcm, size_t frames, AudioMetric
             diff_sq_l += (double)dl * (double)dl;
             if (adl > max_jmp_l) max_jmp_l = adl;
             if ((pl <= 0 && l > 0) || (pl >= 0 && l < 0)) zc++;
+            if (pl <= 0 && l > 0) {
+                double frac = (double)(-pl) / (double)(l - pl);
+                double pos = (double)(i - 1u) + frac;
+                if (rising_zc == 0u) first_rzc_pos = pos;
+                last_rzc_pos = pos;
+                rising_zc++;
+            }
             if (l == pl) rep_adj++;
         }
         uint32_t bucket = ((uint32_t)(uint16_t)l >> 7) & 511u; /* 9-bit quantized level bucket */
@@ -867,7 +923,11 @@ static void compute_audio_metrics(const int16_t *pcm, size_t frames, AudioMetric
     m->max_step_jump = (double)max_jmp_l / 32768.0;
     m->repeated_adj_ratio = (frames > 1u) ? ((double)rep_adj / (double)(frames - 1u)) : 0.0;
     m->zero_crossings_l = zc;
-    m->est_freq_hz = (double)zc * (double)SAMPLE_RATE / (2.0 * (double)frames);
+    if (rising_zc >= 2u && last_rzc_pos > first_rzc_pos) {
+        m->est_freq_hz = (double)(rising_zc - 1u) * (double)SAMPLE_RATE / (last_rzc_pos - first_rzc_pos);
+    } else {
+        m->est_freq_hz = (double)zc * (double)SAMPLE_RATE / (2.0 * (double)frames);
+    }
     m->clipped_samples = clips;
     m->unique_levels_l = uniq;
 }
@@ -922,7 +982,7 @@ static void write_telemetry_json(volatile uint32_t *ctrl,
 
     FILE *fp = fopen(TELEMETRY_JSON_TMP, "w");
     if (!fp) return;
-    fprintf(fp,
+    int pr = fprintf(fp,
         "{"
         "\"schema\":\"soundlab-dsp-telemetry/v1\","
         "\"sample_rate\":%u,"
@@ -995,8 +1055,15 @@ static void write_telemetry_json(volatile uint32_t *ctrl,
         im.hf_energy_ratio, im.max_step_jump, im.repeated_adj_ratio,
         im.clipped_samples, im.unique_levels_l,
         (int)bypass_max_err, gain_ratio_rms, hf_ratio_change);
-    fclose(fp);
-    rename(TELEMETRY_JSON_TMP, TELEMETRY_JSON_PATH);
+    bool write_ok = (pr >= 0) && !ferror(fp);
+    if (fclose(fp) != 0) write_ok = false;
+    if (write_ok) {
+        if (rename(TELEMETRY_JSON_TMP, TELEMETRY_JSON_PATH) != 0) {
+            unlink(TELEMETRY_JSON_TMP);
+        }
+    } else {
+        unlink(TELEMETRY_JSON_TMP);
+    }
 }
 
 static int run_interactive_loop(volatile uint32_t *dma, volatile uint32_t *ctrl,
@@ -1062,6 +1129,8 @@ static int run_interactive_loop(volatile uint32_t *dma, volatile uint32_t *ctrl,
         uint32_t flags = mmio_read(ctrl, REG_CTRL_FLAGS);
         bool ext_mode = (flags & FLAG_SRC_SELECT) != 0;
         uint32_t src_off = 0u;
+        uint32_t ring_frame = 0u;
+        uint32_t rd_before_dma = 0u;
         int32_t src_buffered = 0;
         bool process_dma = true;
 
@@ -1090,7 +1159,8 @@ static int run_interactive_loop(volatile uint32_t *dma, volatile uint32_t *ctrl,
                 usleep(2000);
                 process_dma = false;
             } else {
-                uint32_t ring_frame = rd % SRC_RING_FRAMES;
+                rd_before_dma = rd;
+                ring_frame = rd % SRC_RING_FRAMES;
                 src_off = ring_frame * FRAME_BYTES;
                 mmio_write(ctrl, REG_PLAY_STATE, 2u);
                 idle_bmp_drawn = false;
@@ -1107,20 +1177,45 @@ static int run_interactive_loop(volatile uint32_t *dma, volatile uint32_t *ctrl,
             continue;
         }
 
-        if (ext_mode) {
-            /* Copy raw input chunk before DMA for accurate in-vs-out DSP telemetry */
-            memcpy(in_snapshot, src_buf + src_off, PERIOD_BYTES);
+        int dma_rc = 0;
+        if (ext_mode && (ring_frame + PERIOD_FRAMES > SRC_RING_FRAMES)) {
+            /* Split wrap-around transfer so we never read past the end of audio_src */
+            uint32_t first_frames = SRC_RING_FRAMES - ring_frame;
+            uint32_t second_frames = PERIOD_FRAMES - first_frames;
+            uint32_t first_bytes = first_frames * FRAME_BYTES;
+            uint32_t second_bytes = second_frames * FRAME_BYTES;
+            memcpy(in_snapshot, src_buf + src_off, first_bytes);
+            memcpy(((uint8_t *)in_snapshot) + first_bytes, src_buf, second_bytes);
+            dma_rc = run_audio_dma(dma, src_off, 0u, first_bytes);
+            if (dma_rc == 0) {
+                dma_rc = run_audio_dma(dma, 0u, first_bytes, second_bytes);
+            }
+        } else {
+            if (ext_mode) {
+                /* Copy raw input chunk before DMA for accurate in-vs-out DSP telemetry */
+                memcpy(in_snapshot, src_buf + src_off, PERIOD_BYTES);
+            }
+            dma_rc = run_audio_dma(dma, src_off, 0u, PERIOD_BYTES);
         }
 
-        if (run_audio_dma(dma, src_off, PERIOD_BYTES) != 0) {
+        if (dma_rc != 0) {
             fprintf(stderr, "[WARN] Audio DMA failed; retrying...\n");
             usleep(5000);
             continue;
         }
 
         if (ext_mode) {
-            uint32_t rd = mmio_read(ctrl, REG_SRC_RD_POS);
-            mmio_write(ctrl, REG_SRC_RD_POS, rd + PERIOD_FRAMES);
+            /* Re-validate control state after DMA to avoid TOCTOU overwrite on concurrent seek/pause */
+            uint32_t rd_now = mmio_read(ctrl, REG_SRC_RD_POS);
+            uint32_t wr_now = mmio_read(ctrl, REG_SRC_WR_POS);
+            uint32_t flags_now = mmio_read(ctrl, REG_CTRL_FLAGS);
+            if (rd_now != rd_before_dma ||
+                (int32_t)(wr_now - rd_now) < (int32_t)PERIOD_FRAMES ||
+                (flags_now & FLAG_SRC_SELECT) == 0u ||
+                (flags_now & FLAG_EXT_PAUSE) != 0u) {
+                continue;
+            }
+            mmio_write(ctrl, REG_SRC_RD_POS, rd_before_dma + PERIOD_FRAMES);
         }
 
         bool xrun = false;
@@ -1166,24 +1261,36 @@ int main(int argc, char **argv) {
     int gpio_fd = -1, dma_fd = -1, ctrl_fd = -1;
     uint8_t *src_buf = NULL, *dst_buf = NULL;
     int src_fd = -1, dst_fd = -1;
+    int rc = 1;
 
-    if (open_uio_mmio(UIO_GPIO_NAME, &gpio, &gpio_sz, &gpio_fd) != 0) return 1;
-    if (open_uio_mmio(UIO_DMA_NAME, &dma, &dma_sz, &dma_fd) != 0) return 1;
-    if (open_uio_mmio(UIO_CTRL_NAME, &ctrl, &ctrl_sz, &ctrl_fd) != 0) return 1;
-    if (open_udmabuf(UDMABUF_SRC_DEV, &src_buf, &g_src_phys, &g_src_size, &src_fd) != 0) return 1;
-    if (open_udmabuf(UDMABUF_DST_DEV, &dst_buf, &g_dst_phys, &g_dst_size, &dst_fd) != 0) return 1;
+    if (open_uio_mmio(UIO_GPIO_NAME, &gpio, &gpio_sz, &gpio_fd) != 0) goto cleanup;
+    if (open_uio_mmio(UIO_DMA_NAME, &dma, &dma_sz, &dma_fd) != 0) goto cleanup;
+    if (open_uio_mmio(UIO_CTRL_NAME, &ctrl, &ctrl_sz, &ctrl_fd) != 0) goto cleanup;
+    if (open_udmabuf(UDMABUF_SRC_DEV, &src_buf, &g_src_phys, &g_src_size, &src_fd) != 0) goto cleanup;
+    if (open_udmabuf(UDMABUF_DST_DEV, &dst_buf, &g_dst_phys, &g_dst_size, &dst_fd) != 0) goto cleanup;
+    if (g_src_size < (size_t)SRC_RING_FRAMES * FRAME_BYTES || g_dst_size < PERIOD_BYTES) {
+        fprintf(stderr, "[ERROR] u-dma-buf too small: src=%zu (need %u), dst=%zu (need %u)\n",
+                g_src_size, SRC_RING_FRAMES * FRAME_BYTES, g_dst_size, PERIOD_BYTES);
+        goto cleanup;
+    }
 
     /* Suppress unused-variable warning while keeping gpio0 discovered cleanly */
     (void)gpio;
 
-    int rc = batch_mode
+    rc = batch_mode
         ? run_batch_tests(dma, ctrl, src_buf, dst_buf)
         : run_interactive_loop(dma, ctrl, src_buf, dst_buf);
 
-    munmap(dst_buf, g_dst_size); close(dst_fd);
-    munmap(src_buf, g_src_size); close(src_fd);
-    munmap((void *)ctrl, ctrl_sz); close(ctrl_fd);
-    munmap((void *)dma, dma_sz); close(dma_fd);
-    munmap((void *)gpio, gpio_sz); close(gpio_fd);
+cleanup:
+    if (dst_buf) munmap(dst_buf, g_dst_size);
+    if (dst_fd >= 0) close(dst_fd);
+    if (src_buf) munmap(src_buf, g_src_size);
+    if (src_fd >= 0) close(src_fd);
+    if (ctrl) munmap((void *)ctrl, ctrl_sz);
+    if (ctrl_fd >= 0) close(ctrl_fd);
+    if (dma) munmap((void *)dma, dma_sz);
+    if (dma_fd >= 0) close(dma_fd);
+    if (gpio) munmap((void *)gpio, gpio_sz);
+    if (gpio_fd >= 0) close(gpio_fd);
     return rc;
 }

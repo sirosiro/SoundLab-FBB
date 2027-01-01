@@ -201,6 +201,9 @@ export default function SoundLabMediaPane() {
   const flagsRef = useRef(0);
   const playingRef = useRef(false);
   const loopRef = useRef(true);
+  const eofPendingRef = useRef(false);
+  const eofDrainStartRef = useRef(0);
+  const mountedRef = useRef(true);
   const timeTravelRef = useRef(isTimeTravel);
   const audioStatsRef = useRef(audioStats);
   const brAudioRef = useRef(brAudio);
@@ -221,12 +224,26 @@ export default function SoundLabMediaPane() {
   }, [dsp.SRC_RD_POS?.decimal, dsp.SRC_WR_POS?.decimal, dsp.CTRL_FLAGS?.decimal]);
 
   useEffect(() => { playingRef.current = playing; }, [playing]);
-  useEffect(() => { loopRef.current = loop; }, [loop]);
+  useEffect(() => {
+    loopRef.current = loop;
+    if (loop) {
+      eofPendingRef.current = false;
+      eofDrainStartRef.current = 0;
+    }
+  }, [loop]);
   useEffect(() => { timeTravelRef.current = isTimeTravel; }, [isTimeTravel]);
   useEffect(() => { audioStatsRef.current = audioStats; }, [audioStats]);
   useEffect(() => { brAudioRef.current = brAudio; }, [brAudio]);
   useEffect(() => { audioEnabledRef.current = hdmiAudioEnabled; }, [hdmiAudioEnabled]);
-  useEffect(() => { avOffsetMsRef.current = avOffsetMs; }, [avOffsetMs]);
+  useEffect(() => {
+    avOffsetMsRef.current = avOffsetMs;
+    const v = videoRef.current;
+    if (!playingRef.current && v && mediaType === 'video' && totalFramesRef.current > 0) {
+      const vDur = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : totalFramesRef.current / SAMPLE_RATE;
+      const targetT = Math.max(0, Math.min(vDur, (srcFrameRef.current / SAMPLE_RATE) + (avOffsetMs / 1000)));
+      v.currentTime = targetT;
+    }
+  }, [avOffsetMs, mediaType]);
 
   const lastPaneStateRevRef = useRef(dashboard?.paneStateRevision ?? 0);
   const suppressOffsetPublishRef = useRef(false);
@@ -238,8 +255,10 @@ export default function SoundLabMediaPane() {
     if (rev === lastPaneStateRevRef.current) return;
     lastPaneStateRevRef.current = rev;
     const restored = sanitizeMediaState(dashboard?.pluginPaneStates?.['sl-media-pane']);
-    suppressOffsetPublishRef.current = true;
-    setAvOffsetMs(restored.avOffsetMs);
+    if (restored.avOffsetMs !== avOffsetMsRef.current) {
+      suppressOffsetPublishRef.current = true;
+      setAvOffsetMs(restored.avOffsetMs);
+    }
   }, [dashboard?.paneStateRevision, dashboard?.pluginPaneStates]);
 
   // Publish avOffsetMs to F-BB generic DPPA layout state (debounced, persisted by Save Layout)
@@ -261,8 +280,14 @@ export default function SoundLabMediaPane() {
   }, [avOffsetMs, dashboard?.updatePluginPaneState]);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
-      if (prevUrlRef.current) URL.revokeObjectURL(prevUrlRef.current);
+      mountedRef.current = false;
+      genRef.current += 1;
+      if (prevUrlRef.current) {
+        URL.revokeObjectURL(prevUrlRef.current);
+        prevUrlRef.current = null;
+      }
     };
   }, []);
 
@@ -276,6 +301,8 @@ export default function SoundLabMediaPane() {
   const resetRingAndSeek = async (frameOffset, opts = {}) => {
     if (timeTravelRef.current) return;
     const { pauseExt = false, resetDsp = false } = opts;
+    eofPendingRef.current = false;
+    eofDrainStartRef.current = 0;
     genRef.current += 1;
     const myGen = genRef.current;
     const clampedFrame = Math.max(0, Math.min(totalFramesRef.current, frameOffset | 0));
@@ -308,6 +335,8 @@ export default function SoundLabMediaPane() {
   };
 
   const pauseExternalPlayback = (resetDsp = false) => {
+    eofPendingRef.current = false;
+    eofDrainStartRef.current = 0;
     playingRef.current = false;
     setPlaying(false);
     genRef.current += 1;
@@ -419,6 +448,17 @@ export default function SoundLabMediaPane() {
       const clampedBuf = buffered > 0 ? Math.min(SRC_RING_FRAMES, buffered) : 0;
       setRingBuffered(clampedBuf);
 
+      // Drain remaining ring & downstream buffers on Loop: OFF EOF before pausing
+      if (eofPendingRef.current) {
+        const alsaDelay = Math.max(0, Number(audioStatsRef.current?.buffered_frames ?? audioStatsRef.current?.queued_frames ?? 0));
+        const brAvail = audioEnabledRef.current ? Math.max(0, Number(brAudioRef.current?.avail ?? 0)) : 0;
+        const timedOut = eofDrainStartRef.current > 0 && (Date.now() - eofDrainStartRef.current) >= 2000;
+        if ((buffered < 512 && (alsaDelay + brAvail) <= 256) || timedOut) {
+          pauseExternalPlayback(false);
+        }
+        return;
+      }
+
       if (feedingRef.current || buffered >= HIGH_WATER_FRAMES) {
         return;
       }
@@ -429,6 +469,7 @@ export default function SoundLabMediaPane() {
         const framesToSend = Math.min(CHUNK_FRAMES, HIGH_WATER_FRAMES - Math.max(0, buffered));
         const chunk = new Int16Array(framesToSend * 2);
         let srcPos = srcFrameRef.current;
+        let filledFrames = 0;
         let hitEnd = false;
         for (let i = 0; i < framesToSend; i++) {
           if (srcPos >= total) {
@@ -442,25 +483,32 @@ export default function SoundLabMediaPane() {
           chunk[i * 2] = pcm[srcPos * 2];
           chunk[i * 2 + 1] = pcm[srcPos * 2 + 1];
           srcPos++;
+          filledFrames++;
         }
         if (timeTravelRef.current || myGen !== genRef.current || !playingRef.current) return;
-        const bytes = new Uint8Array(chunk.buffer);
-        const ringIdx = (wrPosRef.current >>> 0) % SRC_RING_FRAMES;
-        const firstFrames = Math.min(framesToSend, SRC_RING_FRAMES - ringIdx);
-        const firstBytes = firstFrames * 4;
-        await writeShmBytes('audio_src', ringIdx * 4, bytes.subarray(0, firstBytes));
-        if (timeTravelRef.current || myGen !== genRef.current || !playingRef.current) return;
-        if (firstFrames < framesToSend) {
-          await writeShmBytes('audio_src', 0, bytes.subarray(firstBytes));
+        const sendFrames = hitEnd
+          ? (filledFrames > 0 ? Math.ceil(filledFrames / 512) * 512 : 0)
+          : framesToSend;
+        if (sendFrames > 0) {
+          const bytes = new Uint8Array(chunk.buffer, 0, sendFrames * 4);
+          const ringIdx = (wrPosRef.current >>> 0) % SRC_RING_FRAMES;
+          const firstFrames = Math.min(sendFrames, SRC_RING_FRAMES - ringIdx);
+          const firstBytes = firstFrames * 4;
+          await writeShmBytes('audio_src', ringIdx * 4, bytes.subarray(0, firstBytes));
           if (timeTravelRef.current || myGen !== genRef.current || !playingRef.current) return;
+          if (firstFrames < sendFrames) {
+            await writeShmBytes('audio_src', 0, bytes.subarray(firstBytes));
+            if (timeTravelRef.current || myGen !== genRef.current || !playingRef.current) return;
+          }
+          wrPosRef.current = (wrPosRef.current + sendFrames) >>> 0;
+          srcFrameRef.current = srcPos;
+          writeRegs({ SRC_WR_POS: wrPosRef.current });
+          const nextBuf = (wrPosRef.current - rdPosRef.current) | 0;
+          setRingBuffered(nextBuf > 0 ? Math.min(SRC_RING_FRAMES, nextBuf) : 0);
         }
-        wrPosRef.current = (wrPosRef.current + framesToSend) >>> 0;
-        srcFrameRef.current = srcPos;
-        writeRegs({ SRC_WR_POS: wrPosRef.current });
-        const nextBuf = (wrPosRef.current - rdPosRef.current) | 0;
-        setRingBuffered(nextBuf > 0 ? Math.min(SRC_RING_FRAMES, nextBuf) : 0);
         if (hitEnd) {
-          pauseExternalPlayback(false);
+          eofPendingRef.current = true;
+          eofDrainStartRef.current = Date.now();
         }
       } catch (err) {
         if (myGen === genRef.current) {
@@ -499,10 +547,16 @@ export default function SoundLabMediaPane() {
     setBusy(true);
     try {
       const arrayBuf = await file.arrayBuffer();
+      if (!mountedRef.current) return;
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
       const ctx = new AudioCtx({ sampleRate: SAMPLE_RATE });
-      const decoded = await ctx.decodeAudioData(arrayBuf.slice(0));
-      await ctx.close();
+      let decoded;
+      try {
+        decoded = await ctx.decodeAudioData(arrayBuf);
+      } finally {
+        await ctx.close().catch(() => {});
+      }
+      if (!mountedRef.current) return;
       const pcm = interleaveToS16(decoded);
       pcmRef.current = pcm;
       totalFramesRef.current = decoded.length;
@@ -516,9 +570,11 @@ export default function SoundLabMediaPane() {
       setDurationSec(decoded.duration);
       await resetRingAndSeek(0, { pauseExt: true, resetDsp: true });
     } catch (err) {
-      setError(`Decode failed: ${err.message || err}`);
+      if (mountedRef.current) {
+        setError(`Decode failed: ${err.message || err}`);
+      }
     } finally {
-      setBusy(false);
+      if (mountedRef.current) setBusy(false);
       e.target.value = '';
     }
   };
@@ -526,6 +582,11 @@ export default function SoundLabMediaPane() {
   const handlePlayToggle = async () => {
     if (isTimeTravel || !pcmRef.current || totalFramesRef.current === 0) return;
     if (!playingRef.current) {
+      eofPendingRef.current = false;
+      eofDrainStartRef.current = 0;
+      if (srcFrameRef.current >= totalFramesRef.current) {
+        srcFrameRef.current = 0;
+      }
       genRef.current += 1;
       const myGen = genRef.current;
       const liveRd = await readLiveRdPos(rdPosRef.current);

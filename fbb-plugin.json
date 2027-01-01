@@ -3,7 +3,7 @@
   "name": "soundlab-fbb",
   "vendor": "F-BB Community",
   "version": "0.1.0",
-  "description": "Boardless FPGA 48kHz stereo Audio DSP & synth studio (AXI4-Stream fixed-point Drive/LPF/Bitcrusher/Delay + u-dma-buf + ALSA + Day-1 MP4/MP3/WAV media loading)",
+  "description": "Boardless FPGA 48kHz stereo Audio DSP & synth studio (AXI4-Stream fixed-point Drive/LPF/Bitcrusher/Delay + u-dma-buf + ALSA + Noise/Sweep/Impulse/Demo Arp test signals & MP4/WebM/MOV/MP3/M4A/WAV media loading)",
   "commands": [
     {
       "desc": "Stage 1: 48kHz Stereo Audio DSP Studio (Built-in Synth + External MP4/MP3/WAV -> RTL DSP -> ALSA)",

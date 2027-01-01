@@ -16,11 +16,14 @@
 ./run.sh
 
 # 対話ラボ起動
-/workspaces/FPGA-BoardlessBench/bin/fbb lab /workspaces/SoundLab-FBB/scenario/01_audio_dsp_studio
+fbb lab ./plugins/SoundLab-FBB/scenario/01_audio_dsp_studio
 ```
 
 ### 対話ラボの使い方
 1. ブラウザで `http://localhost:8080` を開きます。
 2. `HDMI Output Preview` の **`Audio: OFF`** をクリックして **`Audio: ON`** にします。
-3. **`SoundLab DSP Rack`** で波形・周波数・プリセット・エフェクトノブを操作して音と波形/スペクトラム変化を確認します。
-4. **`SoundLab Media Deck`** で **`Load Media (MP4/MP3/WAV)`** または **`Load Demo Arp`** を押し、**`Play`** で外部入力 DMA モードへ自動切替されます。
+3. **`SoundLab DSP Rack`** で波形・周波数・プリセット（`Verify` 6 種 / `Color` 4 種）・エフェクトノブを操作して音と変化を確認します。
+4. **`SoundLab Media Deck`** で **`Load Media (MP4/MP3/WAV)`** または評価用テスト信号（**`Noise`** / **`Sweep`** / **`Impulse`** / **`Demo Arp`**）を読み込み、**`Play`** で外部入力 DMA モードへ自動切替します。
+5. **`SoundLab Scope & Spectrum`** で **`Hold Ref`** による適用前後の波形・FFT 比較や **`Sync:Audio` / `Sync:Live`** 切替・二重バッファ監視を確認します。
+6. **`SoundLab Sweep & Bode`** で **`Bode (LPF)`**・**`Filter Sweep`**・**`SQNR / THD`** の自動定量計測を実行します（計測後は元レジスタへ自動復元）。
+7. **`SoundLab AI Analyzer`** でテレメトリ・トレース確認、`Copy MD` / `Copy JSON`、およびローカル Ollama による自由入力解析を行います。

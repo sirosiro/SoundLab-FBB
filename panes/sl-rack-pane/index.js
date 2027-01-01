@@ -91,7 +91,7 @@ function matchesPreset(preset, cur) {
 
 export default function SoundLabRackPane() {
   const React = window.React || window.FBB?.React;
-  const { useState, useEffect } = window.FBB?.hooks || React;
+  const { useState, useEffect, useRef } = window.FBB?.hooks || React;
   const dashboard = window.FBB?.useDashboard ? window.FBB.useDashboard() : null;
   const socket = dashboard?.socket;
   const isTimeTravel = Boolean(dashboard?.isTimeTravelActive);
@@ -110,6 +110,7 @@ export default function SoundLabRackPane() {
   }
 
   const [flags, setFlags] = useState(FLAG_WAVE_GATE);
+  const flagsRef = useRef(FLAG_WAVE_GATE);
   const [wave, setWave] = useState(2);
   const [freq, setFreq] = useState(220);
   const [drive, setDrive] = useState(256);
@@ -122,9 +123,18 @@ export default function SoundLabRackPane() {
   const [dlyMix, setDlyMix] = useState(64);
   const [masterGain, setMasterGain] = useState(180);
 
+  useEffect(() => { flagsRef.current = flags; }, [flags]);
+
+  const dspSyncKey = [
+    'CTRL_FLAGS', 'OSC_WAVE', 'OSC_FREQ_HZ', 'DRIVE', 'SOFT_CLIP', 'LPF_ALPHA',
+    'BITCRUSH_BITS', 'BITCRUSH_HOLD', 'DELAY_SAMPLES', 'DELAY_FEEDBACK', 'DELAY_MIX', 'MASTER_GAIN',
+  ].map((k) => `${dsp[k]?.decimal ?? ''}:${dsp[k]?.value ?? ''}`).join('|');
+
   useEffect(() => {
     if (!dsp || Object.keys(dsp).length === 0) return;
-    setFlags(readU32(dsp, 'CTRL_FLAGS', FLAG_WAVE_GATE));
+    const nextFlags = readU32(dsp, 'CTRL_FLAGS', FLAG_WAVE_GATE);
+    flagsRef.current = nextFlags;
+    setFlags(nextFlags);
     setWave(readU32(dsp, 'OSC_WAVE', 2) & 3);
     setFreq(readU32(dsp, 'OSC_FREQ_HZ', 220));
     setDrive(readU32(dsp, 'DRIVE', 256));
@@ -136,20 +146,7 @@ export default function SoundLabRackPane() {
     setDlyFb(readU32(dsp, 'DELAY_FEEDBACK', 96));
     setDlyMix(readU32(dsp, 'DELAY_MIX', 64));
     setMasterGain(readU32(dsp, 'MASTER_GAIN', 180));
-  }, [
-    dsp.CTRL_FLAGS?.decimal,
-    dsp.OSC_WAVE?.decimal,
-    dsp.OSC_FREQ_HZ?.decimal,
-    dsp.DRIVE?.decimal,
-    dsp.SOFT_CLIP?.decimal,
-    dsp.LPF_ALPHA?.decimal,
-    dsp.BITCRUSH_BITS?.decimal,
-    dsp.BITCRUSH_HOLD?.decimal,
-    dsp.DELAY_SAMPLES?.decimal,
-    dsp.DELAY_FEEDBACK?.decimal,
-    dsp.DELAY_MIX?.decimal,
-    dsp.MASTER_GAIN?.decimal,
-  ]);
+  }, [dspSyncKey]);
 
   const writeRegs = (regObj) => {
     if (isTimeTravel) return;
@@ -169,7 +166,8 @@ export default function SoundLabRackPane() {
   const toggleFlag = (mask) => {
     if (isTimeTravel) return;
     // Always preserve unrelated bits (e.g. FLAG_EXT_PAUSE)
-    const next = (flags ^ mask) >>> 0;
+    const next = (flagsRef.current ^ mask) >>> 0;
+    flagsRef.current = next;
     setFlags(next);
     writeReg('CTRL_FLAGS', next);
   };
@@ -270,7 +268,8 @@ export default function SoundLabRackPane() {
         disabled: isTimeTravel,
         style: btn(!isExtSrc, '#10b981', isTimeTravel),
         onClick: () => {
-          const n = (flags & ~FLAG_SRC_SELECT) >>> 0; // preserve EXT_PAUSE bit
+          const n = (flagsRef.current & ~FLAG_SRC_SELECT) >>> 0; // preserve EXT_PAUSE bit
+          flagsRef.current = n;
           setFlags(n); writeReg('CTRL_FLAGS', n);
         }
       }, 'Built-in Synth'),
@@ -278,7 +277,8 @@ export default function SoundLabRackPane() {
         disabled: isTimeTravel,
         style: btn(isExtSrc, '#a78bfa', isTimeTravel),
         onClick: () => {
-          const n = (flags | FLAG_SRC_SELECT) >>> 0; // preserve EXT_PAUSE bit
+          const n = (flagsRef.current | FLAG_SRC_SELECT) >>> 0; // preserve EXT_PAUSE bit
+          flagsRef.current = n;
           setFlags(n); writeReg('CTRL_FLAGS', n);
         }
       }, 'External Media'),

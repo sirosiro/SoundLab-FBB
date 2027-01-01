@@ -208,7 +208,7 @@
             "title": "Chaos & Fault Injection"
         }
     },
-    "activeGroup": "5",
+    "activeGroup": "6",
     "_fbb_pane_state": {
         "tracer": {
             "selectedGroup": "ALL",
@@ -225,10 +225,10 @@
         "hiddenTraceKeys": {},
         "panes": {
             "sl-scope-pane": {
-                "manualDelayMs": 450
+                "manualDelayMs": 0
             },
             "sl-media-pane": {
-                "avOffsetMs": -680
+                "avOffsetMs": 0
             }
         },
         "chaos": {
@@ -257,10 +257,7 @@
                 "builtin:serial": true,
                 "builtin:extensions": false,
                 "section:plugins": true,
-                "plugin:soundlab-fbb": true,
-                "plugin:fbb-plugin-rct-z80": false,
-                "plugin:fbb-plugin-space-guidance": false,
-                "plugin:gridaligner-fbb": false
+                "plugin:soundlab-fbb": true
             }
         },
         "hdmi": {
